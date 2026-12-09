@@ -12,6 +12,85 @@ function element(tag, text, className) { const node = document.createElement(tag
 function notice(text) { $('status').textContent = text; $('status').style.display = 'block'; clearTimeout(noticeTimer); noticeTimer = setTimeout(() => { $('status').style.display = 'none'; }, 5500); }
 async function attempt(action) { try { return await action(); } catch (error) { notice(error.message); return null; } }
 function button(label, click, className) { const node = element('button', label, className); node.addEventListener('click', () => attempt(click)); return node; }
+const speechPreviewText = 'こんにちは。日本語の本を読みましょう。';
+let speechGeneration = 0, speechAudio, speechURL, speechText;
+const speechVoices = new Map([[2, '四国めたん'], [3, 'ずんだもん'], [8, '春日部つむぎ'], [10, '雨晴はう']]);
+let speechVoice = Number(localStorage.getItem('speechVoice'));
+if (!speechVoices.has(speechVoice)) speechVoice = 2;
+$('speech-voice').value = String(speechVoice);
+function speechCredit() { return `VOICEVOX:${speechVoices.get(speechVoice)}`; }
+function speechStatus(message) {
+  $('speech-status').hidden = false;
+  $('speech-message').textContent = message;
+  $('speech-settings-message').textContent = message;
+  $('speech-preview').textContent = speechText === speechPreviewText ? '停止朗读' : '下载并试听';
+  $('speech-credit').textContent = speechCredit();
+  $('speech-settings-credit').textContent = speechCredit();
+}
+function releaseSpeechAudio() {
+  if (speechAudio) { speechAudio.pause(); speechAudio.removeAttribute('src'); speechAudio.load(); speechAudio = undefined; }
+  if (speechURL) { URL.revokeObjectURL(speechURL); speechURL = undefined; }
+}
+async function stopSpeech() {
+  speechGeneration++;
+  speechText = undefined;
+  releaseSpeechAudio();
+  $('speech-status').hidden = true;
+  $('speech-settings-message').textContent = '';
+  $('speech-preview').textContent = '下载并试听';
+  await api.call('speech-stop');
+}
+async function speak(text) {
+  $('selection-toolbar').hidden = true;
+  if (speechText === text) { await stopSpeech(); return; }
+  const token = ++speechGeneration;
+  const replacing = Boolean(speechText);
+  speechText = text;
+  releaseSpeechAudio();
+  if (replacing) await api.call('speech-stop');
+  if (token !== speechGeneration) return;
+  speechStatus('正在准备朗读，首次使用会下载约 83 MB 语音资源…');
+  $('speech-stop').textContent = '停止朗读';
+  try {
+    const wav = await api.call('speech', { text, style: speechVoice });
+    if (token !== speechGeneration) return;
+    speechURL = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
+    speechAudio = new Audio(speechURL);
+    speechAudio.onended = () => {
+      if (token !== speechGeneration) return;
+      releaseSpeechAudio(); speechText = undefined;
+      speechStatus('朗读完成'); $('speech-stop').textContent = '关闭';
+    };
+    await speechAudio.play();
+    if (token === speechGeneration) speechStatus('正在朗读');
+  } catch (error) {
+    if (token !== speechGeneration) return;
+    releaseSpeechAudio(); speechText = undefined;
+    speechStatus(error.message || '朗读失败，请重试。');
+    $('speech-stop').textContent = '关闭';
+  }
+}
+function speechButton(text, label = '朗读') {
+  const control = button(label, () => speak(text), 'speech-button');
+  control.title = text;
+  return control;
+}
+$('speech-stop').addEventListener('click', () => attempt(stopSpeech));
+$('speech-voice').addEventListener('change', () => attempt(async () => {
+  await stopSpeech();
+  speechVoice = Number($('speech-voice').value);
+  localStorage.setItem('speechVoice', String(speechVoice));
+  $('speech-settings-credit').textContent = speechCredit();
+}));
+$('speech-settings-credit').textContent = speechCredit();
+$('speech-preview').addEventListener('click', () => attempt(() => speak(speechPreviewText)));
+api.onSpeechProgress(progress => {
+  if (!speechText) return;
+  if (progress.state === 'downloading') speechStatus(`正在下载语音资源 ${Math.floor(progress.done / progress.total * 100)}% · 首次约 83 MB`);
+  else if (progress.state === 'synthesizing') speechStatus('正在合成语音…');
+});
+window.addEventListener('pagehide', () => { releaseSpeechAudio(); api.call('speech-stop').catch(() => {}); });
+
 function currentBook() {
   if (!state || state.current === null) return undefined;
   return state.books.find(book => book.id === state.current) ?? state.books.find(book => !book.removedFromShelf);
@@ -45,49 +124,138 @@ $('toggle-detail').addEventListener('click', () => {
   updateDetailVisibility();
 });
 let annotationKey, readerSegments = [];
-function renderReadingText(text, annotations = []) {
+function renderReadingText(text, annotations = [], markdown) {
+  CSS.highlights.delete('jlpt-core');
+  const reader = $('reader');
+  reader.classList.toggle('markdown', Boolean(markdown));
   const fragment = document.createDocumentFragment();
   readerSegments = [];
-  const append = (parent, start, end) => {
-    if (start === end) return;
+  const appendText = (parent, start, end) => {
+    if (start >= end) return;
     const node = document.createTextNode(text.slice(start, end));
     parent.append(node);
     readerSegments.push({ node, start, end });
   };
-  let offset = 0;
-  for (const annotation of annotations) {
-    const { start, end, kana, saved } = annotation;
-    append(fragment, offset, start);
-    const word = element(kana ? 'ruby' : 'span', undefined, saved ? 'saved-word' : undefined);
-    let cursor = start;
-    for (const [from,to] of annotation.highlights ?? []) {
-      append(word,cursor,from);
-      const mark = element('span',undefined,'saved-word');
-      append(mark,from,to); word.append(mark); cursor = to;
+  let cursor = 0, annotationIndex = 0;
+  const blocks = markdown ?? [{ start: 0, end: text.length }];
+  for (const block of blocks) {
+    const { start, end, kind, depth, spans = [] } = block;
+    if (start < cursor || end < start || end > text.length) continue;
+    appendText(fragment, cursor, start);
+    const tag = kind === 'heading' ? `h${Math.max(1, Math.min(6, depth))}` :
+      kind === 'quote' ? 'blockquote' : kind === 'code' ? 'pre' :
+      kind === 'rule' || kind === 'table' || kind === 'tableHeading' ? 'div' : 'p';
+    const container = markdown ? element(tag) : fragment;
+    if (markdown) {
+      container.className = `md-${kind}`;
+      if (kind === 'list') container.style.paddingInlineStart = `${Math.min(4, Math.max(0, depth)) * 16}px`;
+      if (kind === 'rule') container.setAttribute('role', 'separator');
     }
-    append(word, cursor, end);
-    if (kana) word.append(element('rt', kana));
-    fragment.append(word);
-    offset = end;
+    let spanIndex = 0;
+    const append = (parent, from, to) => {
+      while (from < to) {
+        while (spans[spanIndex] && start + spans[spanIndex].end <= from) spanIndex++;
+        const span = spans[spanIndex];
+        if (!span || start + span.start >= to) { appendText(parent, from, to); return; }
+        if (from < start + span.start) appendText(parent, from, start + span.start);
+        from = Math.max(from, start + span.start);
+        const limit = Math.min(to, start + span.end);
+        let wrapper = parent;
+        if (span.href && /^https?:\/\//i.test(span.href)) {
+          const link = element('a');
+          link.href = span.href;
+          wrapper.append(link);
+          wrapper = link;
+        }
+        for (const [name, tag] of [['strong', 'strong'], ['em', 'em'], ['del', 'del'], ['code', 'code'], ['image', 'span']]) {
+          if (!span.traits.includes(name)) continue;
+          const inline = element(tag, undefined, name === 'image' ? 'md-image-description' : undefined);
+          wrapper.append(inline);
+          wrapper = inline;
+        }
+        appendText(wrapper, from, limit);
+        from = limit;
+      }
+    };
+    let offset = start;
+    for (; annotationIndex < annotations.length && annotations[annotationIndex].start < end; annotationIndex++) {
+      const note = annotations[annotationIndex];
+      if (note.start < offset || note.end > end) continue;
+      append(container, offset, note.start);
+      const word = element(note.kana ? 'ruby' : 'span', undefined, note.saved ? 'saved-word' : undefined);
+      let position = note.start;
+      for (const [from, to] of note.highlights ?? []) {
+        append(word, position, from);
+        const mark = element('span', undefined, 'saved-word');
+        append(mark, from, to);
+        word.append(mark);
+        position = to;
+      }
+      append(word, position, note.end);
+      if (note.kana) word.append(element('rt', note.kana));
+      container.append(word);
+      offset = note.end;
+    }
+    append(container, offset, end);
+    if (markdown) fragment.append(container);
+    cursor = end;
   }
-  append(fragment, offset, text.length);
-  $('reader').replaceChildren(fragment);
+  appendText(fragment, cursor, text.length);
+  reader.replaceChildren(fragment);
+}
+function paintReadingRanges(name, ranges, priority) {
+  CSS.highlights.delete(name);
+  if (!ranges.length) return;
+  const highlight = new Highlight();
+  highlight.priority = priority;
+  let index = 0;
+  for (const [start, end] of ranges) {
+    while (readerSegments[index]?.end <= start) index++;
+    for (let i = index; i < readerSegments.length && readerSegments[i].start < end; i++) {
+      const segment = readerSegments[i];
+      const range = new Range();
+      range.setStart(segment.node, Math.max(start, segment.start) - segment.start);
+      range.setEnd(segment.node, Math.min(end, segment.end) - segment.start);
+      highlight.add(range);
+    }
+  }
+  if (highlight.size) CSS.highlights.set(name, highlight);
+}
+function refreshEpubHighlights(book) {
+  const ranges = [];
+  if (book?.kind === 'EPUB') {
+    const length = book.pages[book.page].length;
+    for (const note of state.notes) {
+      const endPage = note.endPage ?? note.page;
+      if (note.bookID !== book.id || note.kind === 'bookmark' || note.start == null || note.end == null ||
+          book.page < note.page || book.page > endPage) continue;
+      const start = book.page === note.page ? note.start : 0;
+      const end = book.page === endPage ? note.end : length;
+      if (start >= 0 && start < end && end <= length) ranges.push([start, end]);
+    }
+  }
+  ranges.sort((a, b) => a[0] - b[0]);
+  paintReadingRanges('epub-annotation', ranges, -1);
 }
 function refreshReadingAnnotations(book) {
   if (!book) { annotationKey = undefined; return; }
-  const { highlightSavedWords = true, showReadingKana = true } = state.settings;
+  const { highlightSavedWords = true, showReadingKana = true, highlightJLPTWords, jlptHighlightLevels } = state.settings;
   const saved = highlightSavedWords ? state.words.map(word => word.definition.head) : [];
-  const key = JSON.stringify([book.id, book.page, book.readingRevision, saved, showReadingKana]);
+  const levels = highlightJLPTWords ? jlptHighlightLevels : [];
+  const key = JSON.stringify([book.id, book.page, book.readingRevision, saved, showReadingKana, levels]);
   if (annotationKey === key) return;
   annotationKey = key;
-  if (!saved.length && !showReadingKana && !$('reader').querySelector('ruby, .saved-word')) return;
+  if (!levels.length) CSS.highlights.delete('jlpt-core');
+  if (!saved.length && !showReadingKana && !levels.length && !$('reader').querySelector('ruby, .saved-word')) return;
   const payload = { bookID: book.id, page: book.page };
   attempt(async () => {
-    const annotations = await api.call('reading-annotations', payload);
+    const { readings, jlpt } = await api.call('reading-annotations', payload);
     if (annotationKey !== key) return;
     captureReadingScroll();
     const selected = readerSelection()?.payload;
-    renderReadingText(book.pages[book.page], annotations);
+    renderReadingText(book.pages[book.page], readings, book.markdown?.[book.page]);
+    paintReadingRanges('jlpt-core', jlpt, -2);
+    refreshEpubHighlights(currentBook());
     if (selected) {
       window.getSelection().removeAllRanges();
       window.getSelection().addRange(sourceRange(selected.start, selected.end));
@@ -135,10 +303,10 @@ function sync(next) {
   $('book-title').textContent = titles[view] ?? (book ? bookTitle(book) : '阅读');
   $('book-title').title = $('book-title').textContent;
   $('book-location').textContent = view === 'notebook' ? '收藏词义与阅读中的原句' : '';
-  const section = book ? `${book.id}:${book.page}` : null;
+  const section = book ? `${book.id}:${book.page}:${book.markdown ? book.readingRevision ?? 'md' : ''}` : null;
   if (readingSection !== section) {
     readingSection = section;
-    renderReadingText(book?.pages[book.page] ?? '');
+    renderReadingText(book?.pages[book.page] ?? '', [], book?.markdown?.[book.page]);
     readingOffset = book?.readingOffset ?? 0;
     restoreReadingPosition = Boolean(book);
   }
@@ -169,6 +337,9 @@ function sync(next) {
     else tab.removeAttribute('aria-current');
   }
   applySettings();
+  refreshEpubHighlights(book);
+  for (const id of ['highlight-epub', 'bookmark-epub', 'export-epub']) $(id).hidden = book?.kind !== 'EPUB';
+  $('highlight-epub').disabled = !readerSelection();
   refreshReadingAnnotations(book);
   if (view === 'notebook') renderWords();
   if (showingRecords) renderRecords();
@@ -359,7 +530,11 @@ async function importBook() {
     captureReadingScroll();
     await flushReadingProgress();
     const next = await api.call('import');
-    if (next) { cancelQuery(); view = 'reading'; selection = null; readingOffset = 0; clearDetail(); sync(next); }
+    if (next) {
+      cancelQuery(); view = 'reading'; selection = null; readingOffset = 0; clearDetail(); sync(next);
+      const skipped = currentBook()?.skippedEpubMarks;
+      if (skipped) notice(`正文已导入，有 ${skipped} 条内嵌批注无法读取或定位。`);
+    }
   } finally {
     importing = false; $('import').disabled = false; $('import').textContent = '导入文件'; $('cancel-import').hidden = true;
   }
@@ -393,7 +568,7 @@ function dictionaryLanguage(label, text, language) {
   block.append(marker, paragraph);
   return block;
 }
-function importedDictionarySection(name, text) {
+function importedDictionarySection(name, text, definition) {
   if (!/^(?:[①-⑳㉑-㉟㊱-㊿◯]$|▲[ \t]*「|\/[^\S\n]+\S)/m.test(text)) return section(name, text);
   const wrapper = element('section', undefined, 'dictionary-content');
   wrapper.append(element('h3', name));
@@ -436,11 +611,12 @@ function importedDictionarySection(name, text) {
         target().append(group);
       }
       const pair = element('li');
+      const expanded = meikyoExampleSpeech(japanese, lines[0] ?? '', { text: definition.head, reading: definition.reading });
       const original = element('p', japanese, 'example-japanese');
       original.lang = 'ja';
       const translation = element('p', next, 'example-chinese');
       translation.lang = 'zh';
-      pair.append(original, translation);
+      pair.append(original, speechButton(expanded, '朗读例句'), translation);
       examples.append(pair);
       i++;
     } else if (/^\/\s+\S/.test(next)) {
@@ -487,7 +663,7 @@ function definitionBody(definition, selectedWord, { context, actions } = {}) {
   const head = fromModel ? (selectedWord || definition.head) : definition.head;
   const wrapper = element('div');
   const heading = element('div', undefined, 'definition-heading');
-  heading.append(element('h2', head),
+  heading.append(element('h2', head), speechButton(definition.reading || head, '朗读单词'),
     button('moji 词典', () => api.call('moji', { word: head }), 'dictionary-link'));
   wrapper.append(heading);
   if (definition.reading && definition.reading !== head) wrapper.append(element('p', definition.reading, 'reading'));
@@ -499,7 +675,7 @@ function definitionBody(definition, selectedWord, { context, actions } = {}) {
     if (definition.pos?.length) local.append(section('词性 · JMdict', definition.pos.join(' · '), undefined, 'h4'));
   }
   const imported = definition.dictionaryText
-    ? importedDictionarySection(`本地词典 · ${definition.dictionaryName}`, definition.dictionaryText)
+    ? importedDictionarySection(`本地词典 · ${definition.dictionaryName}`, definition.dictionaryText, definition)
     : null;
   const model = fromModel && definition.chinese;
   if (model) wrapper.append(modelDefinitionContent(definition, head));
@@ -725,7 +901,8 @@ function renderRecords() {
     return;
   }
   const notes = query ? state.notes.filter(note =>
-    note.body.toLowerCase().includes(query) || note.excerpt?.toLowerCase().includes(query)
+    note.body.toLowerCase().includes(query) || note.excerpt?.toLowerCase().includes(query) ||
+    (note.kind === 'bookmark' && '书签'.includes(query)) || (note.kind === 'highlight' && '高亮'.includes(query))
   ) : notesByBook.get(book.id) ?? [];
   const booksByID = new Map(state.books.map(item => [item.id, item]));
   $('note-list').replaceChildren(...notes.map(note => {
@@ -733,10 +910,15 @@ function renderRecords() {
     const card = element('article', undefined, 'note-card');
     const actions = element('div', undefined, 'button-row');
     if (query) card.append(element('small', bookTitle(sourceBook)));
-    const source = button(noteLocation(sourceBook, note.page), () => navigate(sourceBook.id, note.page, 0));
+    if (note.kind === 'bookmark' || note.kind === 'highlight') {
+      actions.append(element('small', note.kind === 'bookmark' ? '书签' : '高亮', 'muted'));
+    }
+    const source = button(noteLocation(sourceBook, note.page), () => navigate(sourceBook.id, note.page, note.start ?? 0));
     source.title = '返回原文';
-    actions.append(source, button('编辑', () => openNote(note)), button('删除', async () => {
-      if (window.confirm('删除这条笔记？')) sync(await api.call('delete-note', { id: note.id }));
+    actions.append(source);
+    if (!note.kind || note.kind === 'note') actions.append(button('编辑', () => openNote(note)));
+    actions.append(button('删除', async () => {
+      if (window.confirm('删除这条记录？')) sync(await api.call('delete-note', { id: note.id }));
     }));
     card.append(actions);
     if (note.excerpt) card.append(element('blockquote', note.excerpt, 'note-excerpt'));
@@ -809,12 +991,14 @@ async function updateSelection() {
   selectionTimer = undefined;
   const id = ++selectionRequest;
   const activeSelection = readerSelection();
+  $('highlight-epub').disabled = !activeSelection;
   const toolbar = $('selection-toolbar');
-  if (!activeSelection || document.querySelector('dialog[open]')) { toolbar.hidden = true; return; }
+  const menuOpen = () => $('reading-more-actions').matches(':popover-open');
+  if (!activeSelection || menuOpen() || document.querySelector('dialog[open]')) { toolbar.hidden = true; return; }
   const { range, payload } = activeSelection;
   let level; try { level = await api.call('level', payload); } catch { level = 'none'; }
   const book = currentBook();
-  if (id !== selectionRequest || view !== 'reading' || document.querySelector('dialog[open]') ||
+  if (id !== selectionRequest || view !== 'reading' || menuOpen() || document.querySelector('dialog[open]') ||
       payload.bookID !== book?.id || payload.page !== book?.page) return;
   selection = payload;
   toolbar.replaceChildren();
@@ -825,6 +1009,7 @@ async function updateSelection() {
   const surface = book.pages[book.page].slice(payload.start,payload.end);
   if (surface.length <= 80 && /\p{Script=Han}/u.test(surface) && !/[\s。！？、]/u.test(surface))
     toolbar.append(button('校正读音', () => editReading(payload,surface)));
+  if (level !== 'none') toolbar.append(speechButton(surface));
   if (level !== 'none') toolbar.append(button('大模型对话', () => showChat()));
   if (!toolbar.childElementCount) { toolbar.hidden = true; return; }
   toolbar.hidden = false;
@@ -866,6 +1051,12 @@ $('reader').addEventListener('keydown', event => {
   attempt(() => turnPage(event.key === 'ArrowRight' ? 1 : -1));
 });
 $('reader').addEventListener('click', event => attempt(async () => {
+  const link = event.target.closest('a');
+  if (link) {
+    event.preventDefault();
+    if (window.getSelection().isCollapsed) await api.call('open-markdown-link', { url: link.href });
+    return;
+  }
   if (!state?.settings.singleClick || event.detail !== 1 || !window.getSelection().isCollapsed) return;
   const caret = document.caretRangeFromPoint(event.clientX, event.clientY);
   if (!caret || !$('reader').contains(caret.startContainer)) return;
@@ -875,7 +1066,7 @@ $('reader').addEventListener('click', event => attempt(async () => {
 }));
 document.addEventListener('copy', event => {
   const selected = readerSelection();
-  if (!selected || !$('reader').querySelector('ruby') || !event.clipboardData) return;
+  if (!selected || !event.clipboardData || (!currentBook().markdown && !$('reader').querySelector('ruby'))) return;
   const { page, start, end } = selected.payload;
   event.clipboardData.setData('text/plain', currentBook().pages[page].slice(start, end));
   event.preventDefault();
@@ -885,6 +1076,11 @@ async function openSettings() {
   const settings = state.settings;
   $('single-click').checked = settings.singleClick;
   $('highlight-saved').checked = settings.highlightSavedWords ?? true;
+  $('highlight-jlpt').checked = settings.highlightJLPTWords;
+  $('jlpt-levels').disabled = !settings.highlightJLPTWords;
+  for (const input of $('jlpt-levels').querySelectorAll('input')) {
+    input.checked = settings.jlptHighlightLevels.includes(Number(input.value));
+  }
   $('reading-kana').checked = settings.showReadingKana ?? true;
   $('font-size').value = settings.fontSize; $('font-value').value = settings.fontSize;
   $('definition-size').value = settings.definitionSize; $('definition-value').value = settings.definitionSize;
@@ -947,6 +1143,14 @@ for (const [id, key, output] of [['font-size', 'fontSize', 'font-value'], ['defi
 for (const [id, key] of [['highlight-saved', 'highlightSavedWords'], ['reading-kana', 'showReadingKana']]) {
   $(id).addEventListener('change', () => attempt(async () => sync(await api.call('settings', { [key]: $(id).checked }))));
 }
+$('highlight-jlpt').addEventListener('change', () => attempt(async () => {
+  sync(await api.call('settings', { highlightJLPTWords: $('highlight-jlpt').checked }));
+  $('jlpt-levels').disabled = !state.settings.highlightJLPTWords;
+}));
+$('jlpt-levels').addEventListener('change', () => attempt(async () => {
+  const jlptHighlightLevels = Array.from($('jlpt-levels').querySelectorAll('input:checked'), input => Number(input.value));
+  sync(await api.call('settings', { jlptHighlightLevels }));
+}));
 $('single-click').addEventListener('change', () => attempt(async () => sync(await api.call('settings', { singleClick: $('single-click').checked }))));
 $('provider').addEventListener('change', () => { if ($('provider').value === 'deepseek') { $('api-url').value = 'https://api.deepseek.com'; $('model-name').value = 'deepseek-flash'; } });
 $('save-model').addEventListener('click', () => attempt(async () => {
@@ -1089,15 +1293,52 @@ $('book-info-form').addEventListener('submit', event => {
     } finally { save.disabled = false; }
   });
 });
-$('write-note').addEventListener('mousedown', event => event.preventDefault());
+for (const id of ['reading-more', 'write-note', 'highlight-epub', 'bookmark-epub']) {
+  $(id).addEventListener('mousedown', event => { if (readerSelection()) event.preventDefault(); });
+}
+$('reading-more-actions').addEventListener('beforetoggle', event => {
+  if (event.newState === 'open') $('selection-toolbar').hidden = true;
+});
 $('write-note').addEventListener('click', () => {
   const book = currentBook();
   if (!book) return;
   const selected = readerSelection()?.payload;
   $('reading-more-actions').hidePopover();
   $('selection-toolbar').hidden = true;
-  openNote(selected ?? { bookID: book.id, page: book.page });
+  const visible = book.kind === 'EPUB' ? { start: readingOffset, end: readingOffset } : {};
+  openNote(selected ?? { bookID: book.id, page: book.page, ...visible });
 });
+$('highlight-epub').addEventListener('click', () => attempt(async () => {
+  const selected = readerSelection()?.payload;
+  if (!selected || currentBook()?.kind !== 'EPUB') return;
+  $('reading-more-actions').hidePopover();
+  sync(await api.call('save-note', { ...selected, kind: 'highlight', body: '' }));
+  window.getSelection().removeAllRanges();
+  notice('高亮已保存');
+}));
+$('bookmark-epub').addEventListener('click', () => attempt(async () => {
+  if (currentBook()?.kind !== 'EPUB') return;
+  const selected = readerSelection()?.payload;
+  captureReadingScroll();
+  const start = selected?.start ?? readingOffset;
+  $('reading-more-actions').hidePopover();
+  sync(await api.call('save-note', { ...selectionPayload(start, start), kind: 'bookmark', body: '' }));
+  notice('书签已保存');
+}));
+$('export-epub').addEventListener('click', () => attempt(async () => {
+  const book = currentBook();
+  if (book?.kind !== 'EPUB') return;
+  $('reading-more-actions').hidePopover();
+  const control = $('export-epub');
+  control.disabled = true;
+  control.textContent = '正在导出 EPUB…';
+  try {
+    if (await api.call('export-annotated-epub', { bookID: book.id })) notice('已导出含批注的 EPUB');
+  } finally {
+    control.disabled = false;
+    control.textContent = '导出含批注的 EPUB…';
+  }
+}));
 $('new-note').addEventListener('click', () => {
   const book = notesBook();
   openNote({ bookID: book.id, page: book.page });

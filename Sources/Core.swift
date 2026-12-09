@@ -45,6 +45,11 @@ struct Book: Codable, Identifiable {
     var sourceReadings: [[BookReading]]?
     var localReadings: [Int: [BookReading]]?
     var bookReadings: [String: String]?
+    var epubSourcePath: String?
+    var importedEpubIDs: [String]?
+    var epubMarks: [EpubMark]?
+    var skippedEpubMarks: Int?
+    var markdown: [[MarkdownBlock]]?
 
     func clampedReadingOffset(_ offset: Int) -> Int {
         min(max(0, offset), max(0, pages[page].utf16.count - 1))
@@ -162,15 +167,147 @@ struct Lookup {
     var range: NSRange { NSRange(location: occurrence.offset, length: occurrence.context.word.utf16.count) }
 }
 
+enum ReadingNoteKind: String, Codable {
+    case note, highlight, bookmark
+}
+
 struct ReadingNote: Codable, Identifiable {
     var id = UUID()
     let bookID: UUID
     let page: Int
     let excerpt: String?
     var body: String
+    var kind: ReadingNoteKind?
+    var start: Int?
+    var end: Int?
+    var endPage: Int?
+    var epubID: String?
+    var color: String?
+    var created: String?
 
+    var type: ReadingNoteKind { kind ?? .note }
     var hasBody: Bool { !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var hasExcerpt: Bool { !(excerpt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    func highlightRange(page visiblePage: Int, length: Int) -> NSRange? {
+        guard type != .bookmark, let start, let end, page <= visiblePage, visiblePage <= (endPage ?? page) else { return nil }
+        let lower = visiblePage == page ? start : 0
+        let upper = visiblePage == (endPage ?? page) ? end : length
+        guard lower >= 0, lower < upper, upper <= length else { return nil }
+        return NSRange(location: lower, length: upper - lower)
+    }
+}
+
+struct EpubMark: Codable {
+    let id: String
+    let kind: ReadingNoteKind
+    let body: String
+    let at: Int
+    let end: Int
+    var color: String?
+    var created: String?
+}
+
+struct EpubEmbedding: Encodable {
+    let id: String
+    let generated: String
+    let text: String
+    let knownIDs: [String]
+    let marks: [EpubMark]
+}
+
+struct EpubOffsets {
+    // Match ECMAScript \s, which the shared EPUB worker uses to count visible text.
+    private static let whitespace = CharacterSet(charactersIn: "\u{0009}\u{000A}\u{000B}\u{000C}\u{000D} \u{00A0}\u{1680}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}")
+        .union(CharacterSet(charactersIn: "\u{2000}"..."\u{200A}"))
+    private let pages: [String]
+    private let boundaries: [Int]
+
+    static func compact(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter { !whitespace.contains($0) }))
+    }
+
+    init(_ pages: [String]) {
+        self.pages = pages
+        var boundaries = [0]
+        for text in pages { boundaries.append(boundaries[boundaries.count - 1] + Self.compact(text).utf16.count) }
+        self.boundaries = boundaries
+    }
+
+    func ordinal(page: Int, offset: Int) -> Int? {
+        guard pages.indices.contains(page), offset >= 0, offset <= pages[page].utf16.count,
+              let stop = String.Index(utf16Offset: offset, in: pages[page]).samePosition(in: pages[page].unicodeScalars) else { return nil }
+        let before = String(pages[page].unicodeScalars[..<stop])
+        return boundaries[page] + Self.compact(before).utf16.count
+    }
+
+    private func position(_ ordinal: Int, isEnd: Bool) -> (page: Int, offset: Int)? {
+        guard ordinal >= 0, let last = boundaries.last, ordinal <= last, !pages.isEmpty else { return nil }
+        var low = 0, high = pages.count
+        while low < high {
+            let mid = (low + high) / 2
+            if boundaries[mid + 1] < ordinal || (!isEnd && boundaries[mid + 1] == ordinal) { low = mid + 1 }
+            else { high = mid }
+        }
+        guard pages.indices.contains(low) else { return nil }
+        var count = boundaries[low], offset = 0
+        for scalar in pages[low].unicodeScalars {
+            let length = scalar.utf16.count
+            if !Self.whitespace.contains(scalar) {
+                if !isEnd, count == ordinal { return (low, offset) }
+                count += length
+                if isEnd, count == ordinal { return (low, offset + length) }
+                if count > ordinal { return nil }
+            }
+            offset += length
+        }
+        return count == ordinal ? (low, offset) : nil
+    }
+
+    func note(_ mark: EpubMark, bookID: UUID) -> ReadingNote? {
+        guard let start = position(mark.at, isEnd: false),
+              let end = mark.at == mark.end ? start : position(mark.end, isEnd: true),
+              end.page >= start.page else { return nil }
+        let excerpt: String?
+        if mark.at == mark.end { excerpt = nil }
+        else if start.page == end.page {
+            excerpt = (pages[start.page] as NSString).substring(with: NSRange(location: start.offset, length: end.offset - start.offset))
+        } else {
+            let parts = [(pages[start.page] as NSString).substring(from: start.offset)]
+                + pages[(start.page + 1)..<end.page] + [(pages[end.page] as NSString).substring(to: end.offset)]
+            excerpt = parts.joined(separator: "\n\n")
+        }
+        return ReadingNote(bookID: bookID, page: start.page, excerpt: excerpt.map { String($0.prefix(8000)) },
+                           body: mark.body, kind: mark.kind,
+                           start: start.offset, end: end.offset, endPage: end.page, epubID: mark.id, color: mark.color,
+                           created: mark.created)
+    }
+
+    func embedding(book: Book, notes: [ReadingNote]) throws -> EpubEmbedding {
+        let generated = ISO8601DateFormatter().string(from: .now)
+        let marks = try notes.map { note in
+            guard book.pages.indices.contains(note.page) else { throw BookImport.Failure(message: "批注所在的章节不存在。") }
+            let source = book.pages[note.page] as NSString
+            var start = note.start ?? 0
+            var end = note.end ?? start
+            var body = note.body
+            if note.start == nil, let excerpt = note.excerpt, !excerpt.isEmpty {
+                let match = source.range(of: excerpt, options: .literal)
+                if match.location != NSNotFound, source.range(of: excerpt, options: .literal,
+                    range: NSRange(location: match.location + 1, length: source.length - match.location - 1)).location == NSNotFound {
+                    start = match.location
+                    end = NSMaxRange(match)
+                } else { body = [body, excerpt].filter { !$0.isEmpty }.joined(separator: "\n\n") }
+            }
+            guard let at = ordinal(page: note.page, offset: start),
+                  let limit = ordinal(page: note.endPage ?? note.page, offset: end), limit >= at,
+                  body.utf16.count <= 64_000 else { throw BookImport.Failure(message: "有批注的位置无效或正文过长。") }
+            return EpubMark(id: note.epubID ?? "urn:uuid:\(note.id.uuidString.lowercased())",
+                            kind: note.type, body: body, at: at, end: limit, color: note.color, created: note.created)
+        }
+        return EpubEmbedding(id: "urn:uuid:\(book.id.uuidString.lowercased())", generated: generated,
+                             text: Self.compact(pages.joined()), knownIDs: book.importedEpubIDs ?? [], marks: marks)
+    }
 }
 
 struct LibraryData: Codable {
@@ -208,13 +345,21 @@ enum BookImport {
         let pages: [String]
         let metadata: BookMetadata?
         var sourceReadings: [[BookReading]]?
+        var epubMarks: [EpubMark]?
+        var skippedEpubMarks: Int?
+        var markdown: [[MarkdownBlock]]?
         switch kind {
         case "PDF":
             (pages, metadata) = try await Task.detached(priority: .userInitiated) { try readPDF(url) }.value
-        case "TXT", "MD":
+        case "TXT":
             pages = try await Task.detached(priority: .userInitiated) {
                 paginate(try readText(url, description: "文本文件"))
             }.value
+            metadata = nil
+        case "MD":
+            let document = try await EbookImport.readDocument(url, resources: ebookResources, timeout: timeout)
+            pages = document.sections
+            markdown = document.markdown
             metadata = nil
         case "SRT":
             pages = try await Task.detached(priority: .userInitiated) { try readSubtitles(url) }.value
@@ -223,6 +368,10 @@ enum BookImport {
             let ebook = try await EbookImport.readDocument(url, resources: ebookResources, timeout: timeout)
             pages = paginate(ebook.sections.joined(separator: "\n\n"))
             metadata = ebook.metadata
+            if kind == "EPUB" {
+                epubMarks = ebook.marks
+                skippedEpubMarks = ebook.skippedMarks
+            }
             if !ebook.ruby.isEmpty {
                 var ordinal = 0, index = 0
                 // Match JS whitespace during the transport from pre-pagination text.
@@ -255,7 +404,9 @@ enum BookImport {
         guard pages.contains(where: { !$0.isEmpty }) else {
             throw Failure(message: "文件中没有可提取的文字。扫描版 PDF 需要先进行 OCR。")
         }
-        return Book(name: url.lastPathComponent, kind: kind, pages: pages, metadata: metadata, sourceReadings: sourceReadings)
+        return Book(name: url.lastPathComponent, kind: kind, pages: pages, metadata: metadata,
+                    sourceReadings: sourceReadings, epubSourcePath: kind == "EPUB" ? url.path : nil,
+                    epubMarks: epubMarks, skippedEpubMarks: skippedEpubMarks, markdown: markdown)
     }
 
     private static func readText(_ url: URL, description: String) throws -> String {
@@ -360,6 +511,7 @@ struct ReadingAnnotation: Equatable {
     let range: NSRange
     let kana: String
     let saved: Bool
+    var coreVocabulary = false
 }
 
 final class Lexicon {

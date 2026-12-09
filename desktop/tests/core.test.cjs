@@ -91,7 +91,8 @@ test('UTF-8 TXT 导入与段落重排', async () => {
     fs.writeFileSync(markdown, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('# 日本語\n文章。', 'utf16le')]));
     const importedMarkdown = await readBook(markdown);
     assert.equal(importedMarkdown.kind, 'MD');
-    assert.equal(importedMarkdown.pages[0], '# 日本語\n文章。');
+    assert.equal(importedMarkdown.pages[0], '日本語\n\n文章。');
+    assert.equal(importedMarkdown.markdown[0][0].kind, 'heading');
     fs.writeFileSync(file, Buffer.from([0xff, 0xff]));
     await assert.rejects(readBook(file), /编码/);
     assert.equal(paginate('あ'.repeat(1100) + '\n\n次の段落。').length, 2);

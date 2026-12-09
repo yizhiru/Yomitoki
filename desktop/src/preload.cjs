@@ -6,6 +6,11 @@ contextBridge.exposeInMainWorld('yomitoki', {
     return response.value;
   },
   flushReadingProgress: input => ipcRenderer.sendSync('yomitoki:flush-reading-progress', input),
+  onSpeechProgress: callback => {
+    const handler = (_event, progress) => callback(progress);
+    ipcRenderer.on('speech-progress', handler);
+    return () => ipcRenderer.removeListener('speech-progress', handler);
+  },
   onProgress: callback => {
     const handler = (_event, progress) => callback(progress);
     ipcRenderer.on('model-progress', handler);

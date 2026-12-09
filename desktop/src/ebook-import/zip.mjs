@@ -23,12 +23,12 @@ export function inspectZip(bytes, limits = LIMITS, onEntry, label = 'EPUB') {
     onEntry?.({
       name: bytes.subarray(position + 46, position + 46 + view.getUint16(position + 28, true)),
       method: view.getUint16(position + 10, true), crc: view.getUint32(position + 16, true),
-      compressed, unpacked, local, directoryOffset: offset,
+      compressed, unpacked, local, directoryOffset: offset, start: position, end: position + length,
     });
     position += length;
   }
   if (position !== offset + size) throw new Error(`${label} ZIP 目录长度无效。`);
-  return { count, total };
+  return { count, total, offset, end };
 }
 
 export function inspectMobi(bytes) {

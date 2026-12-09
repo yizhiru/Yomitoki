@@ -2,16 +2,19 @@ const path = require('node:path');
 const { execFile } = require('node:child_process');
 
 let last;
-function automatic(text, resources) {
-  if (last?.text === text) return last.promise;
+function automatic(text, resources, includeJLPT) {
+  if (last?.text === text && (last.includeJLPT || !includeJLPT)) return last.promise;
   last?.child?.kill();
-  const request = {text};
+  const request = {text, includeJLPT};
   const name = process.platform === 'win32' ? 'sudachi-reader.exe' : 'sudachi-reader';
   const promise = new Promise(resolve => {
-    const child = execFile(path.join(resources, 'sudachi-reader', name), [], {
+    const child = execFile(path.join(resources, 'sudachi-reader', name), includeJLPT ? ['--annotations'] : [], {
       windowsHide: true, timeout: 20000, maxBuffer: 64 * 1024 * 1024,
     }, (error, stdout) => {
-      try { resolve(error ? null : JSON.parse(stdout)); } catch { resolve(null); }
+      try {
+        const data = error ? null : JSON.parse(stdout);
+        resolve(Array.isArray(data) ? { readings: data, jlpt: [] } : data);
+      } catch { resolve(null); }
     });
     request.child = child;
     child.once('close', () => { request.child = null; });
@@ -43,17 +46,37 @@ function bookMatches(text, rules, tokens) {
   return matches.sort((a,b) => b.surface.length - a.surface.length);
 }
 
-async function annotations(book, dictionary, saved, showKana, resources) {
+function vocabularyRanges(text, words, levels, saved) {
+  if (!words?.length || !levels.length) return [];
+  const marked = new Uint8Array(text.length);
+  for (const word of words) {
+    if (word.levels.some(level => levels.includes(level))) marked.fill(1, word.start, word.end);
+  }
+  for (const word of saved) if (word.saved) marked.fill(0, word.start, word.end);
+  const ranges = [];
+  for (let i = 0; i < marked.length;) {
+    if (!marked[i]) { i++; continue; }
+    const start = i++;
+    while (marked[i]) i++;
+    ranges.push([start, i]);
+  }
+  return ranges;
+}
+
+async function annotations(book, dictionary, saved, showKana, levels, resources) {
   const text = book.pages[book.page];
-  if (!showKana) return saved.size ? dictionary.readingAnnotations(text, saved, false) : [];
-  const auto = await automatic(text, resources);
-  const fallback = !auto || saved.size ? dictionary.readingAnnotations(text, saved, !auto) : [];
+  const auto = showKana || levels.length ? await automatic(text, resources, levels.length > 0) : null;
+  const readings = auto?.readings;
+  const fallback = (showKana && !readings) || saved.size
+    ? dictionary.readingAnnotations(text, saved, showKana && !readings) : [];
+  const jlpt = vocabularyRanges(text, auto?.jlpt, levels, fallback);
+  if (!showKana) return { readings: fallback, jlpt };
   const used = new Uint8Array(text.length), marked = new Uint8Array(text.length);
   for (const r of fallback) if (r.saved) marked.fill(1, r.start, r.end);
   const result = [];
   const layers = [book.localReadings?.[book.page], bookMatches(text, book.bookReadings, t => dictionary.tokens(t)),
     book.sourceReadings?.[book.page],
-    auto ?? fallback.filter(r => r.kana).map(r => ({...r, surface:text.slice(r.start,r.end)}))];
+    readings ?? fallback.filter(r => r.kana).map(r => ({...r, surface:text.slice(r.start,r.end)}))];
   for (const layer of layers) for (const {start, surface, kana} of layer ?? []) {
     const end = start + surface.length;
     if (!surface || !kana || start < 0 || !text.startsWith(surface,start) || used.subarray(start,end).includes(1)) continue;
@@ -75,6 +98,6 @@ async function annotations(book, dictionary, saved, showKana, resources) {
     while (i < text.length && marked[i] && !used[i]) i++;
     result.push({start,end:i,kana:'',saved:true});
   }
-  return result.sort((a,b) => a.start - b.start);
+  return { readings: result.sort((a,b) => a.start - b.start), jlpt };
 }
 module.exports = {annotations};

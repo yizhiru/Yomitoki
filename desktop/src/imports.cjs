@@ -49,8 +49,10 @@ async function readBook(file, { signal, parent, extractEbook } = {}) {
   signal?.throwIfAborted();
   const kind = path.extname(file).slice(1).toUpperCase();
   if (!['PDF', 'EPUB', 'MOBI', 'TXT', 'MD', 'SRT'].includes(kind)) throw new Error('请选择 PDF、EPUB、MOBI、SRT、TXT 或 MD 文件。');
-  if ((await fs.stat(file)).size > 300_000_000) throw new Error('文件超过 300 MB，请先拆分。');
-  let pages, metadata, sourceReadings;
+  const size = (await fs.stat(file)).size;
+  if (size > 300_000_000) throw new Error('文件超过 300 MB，请先拆分。');
+  if (kind === 'MD' && size > 10_000_000) throw new Error('Markdown 文件超过 10 MB。');
+  let pages, metadata, sourceReadings, epubMarks, skippedEpubMarks, epubSourcePath, markdown;
   if (kind === 'PDF') {
     const canvas = require('@napi-rs/canvas');
     globalThis.DOMMatrix ||= canvas.DOMMatrix;
@@ -79,12 +81,21 @@ async function readBook(file, { signal, parent, extractEbook } = {}) {
       }
     } finally { await task.destroy(); }
   } else if (kind === 'SRT') pages = await readSubtitles(file);
-  else if (kind === 'TXT' || kind === 'MD') pages = paginate(await readText(file, '文本文件'));
-  else {
+  else if (kind === 'TXT') pages = paginate(await readText(file, '文本文件'));
+  else if (kind === 'MD' && !parent && !extractEbook) {
+    const { readMarkdown } = await import('./ebook-import/markdown.mjs');
+    ({ sections: pages, markdown } = readMarkdown(await readText(file, 'Markdown 文件')));
+  } else {
     const extract = extractEbook || require('./ebook-import.cjs').readEbook;
     const ebook = await extract(file, { signal, parent });
-    pages = paginate(ebook.sections.join('\n\n'));
+    if (kind === 'MD') markdown = ebook.markdown;
+    pages = markdown ? ebook.sections : paginate(ebook.sections.join('\n\n'));
     metadata = bookMetadata(ebook.metadata);
+    if (kind === 'EPUB') {
+      epubMarks = ebook.marks;
+      skippedEpubMarks = ebook.skippedMarks;
+      epubSourcePath = path.resolve(file);
+    }
     if (ebook.ruby?.length) {
       sourceReadings = pages.map(() => []);
       let ordinal = 0, index = 0;
@@ -103,6 +114,7 @@ async function readBook(file, { signal, parent, extractEbook } = {}) {
   signal?.throwIfAborted();
   if (!pages.some(page => page.trim())) throw new Error('没有可读取的文字。扫描 PDF 需要先进行 OCR。');
   if (pages.join('').length > 10_000_000) throw new Error('提取文字过多，请拆分文档。');
-  return { id: randomUUID(), name: path.basename(file), kind, pages, page: 0, metadata, sourceReadings };
+  return { id: randomUUID(), name: path.basename(file), kind, pages, page: 0, metadata, sourceReadings,
+    epubMarks, skippedEpubMarks, epubSourcePath, markdown };
 }
 module.exports = { paginate, readBook, bookMetadata };

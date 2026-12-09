@@ -3,18 +3,21 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { randomUUID } = require('node:crypto');
-const { Store, exportWords } = require('./store.cjs');
+const { Store, exportWords, jlptLevels } = require('./store.cjs');
 const { Dictionary, ImportedDictionary, selectionLevel } = require('./dictionary.cjs');
 const { readBook, bookMetadata } = require('./imports.cjs');
 const { readEbook } = require('./ebook-import.cjs');
+const { importEpubNotes, embeddingFor } = require('./epub-annotations.cjs');
 const { endpoint, completion, decodeAnalysis, decodeDefinition, prompts } = require('./models.cjs');
+const { createLocalSpeech } = require('./speech.cjs');
 const { LocalEngine, MODEL, validateModel, downloadModel } = require('./translation.cjs');
 
 app.setName('Yomitoki');
 if (process.platform === 'win32') app.setAppUserModelId('org.yizhiru.yomitoki');
 if (process.env.YOMITOKI_DATA_DIRECTORY) app.setPath('userData', process.env.YOMITOKI_DATA_DIRECTORY);
+let speech;
 let window, store, dictionary, engine, ready, request, download, generation = 0, lastLookup, importing, quitting = false;
-let importedDictionary, dictionaryMessage, updatingDictionaries = false;
+let importedDictionary, dictionaryMessage, updatingDictionaries = false, exportingEPUB = false;
 const entryFile = path.join(__dirname, 'renderer/index.html');
 const resources = () => app.isPackaged ? path.join(process.resourcesPath, 'reading') : path.join(__dirname, '../.build/resources');
 const state = () => ({ ...store.publicState(), version: app.getVersion(), platform: process.platform, translationRuntime: engine.status(),
@@ -55,10 +58,16 @@ async function saveSettings(input) {
     if (!Number.isFinite(value) || value < min || value > max) throw new Error('显示设置数值无效。');
     return value;
   };
+  const levels = input.jlptHighlightLevels ?? current.jlptHighlightLevels;
+  if (!Array.isArray(levels) || !levels.every(level => jlptLevels.includes(level))) {
+    throw new Error('JLPT 高亮等级无效。');
+  }
   const next = { fontSize: numeric('fontSize', 16, 40), definitionSize: numeric('definitionSize', 14, 30),
     sidebarWidth: numeric('sidebarWidth', 160, 400), detailWidth: numeric('detailWidth', 260, 800),
     singleClick: input.singleClick === undefined ? current.singleClick : Boolean(input.singleClick),
     highlightSavedWords: input.highlightSavedWords ?? current.highlightSavedWords ?? true,
+    highlightJLPTWords: input.highlightJLPTWords === undefined ? current.highlightJLPTWords : Boolean(input.highlightJLPTWords),
+    jlptHighlightLevels: jlptLevels.filter(level => levels.includes(level)),
     showReadingKana: input.showReadingKana ?? current.showReadingKana ?? true,
     provider: input.provider ?? current.provider, model: input.model ?? current.model, url: input.url ?? current.url,
     mirror: input.mirror ?? current.mirror, translationAcceleration: input.translationAcceleration ?? current.translationAcceleration };
@@ -218,8 +227,18 @@ async function dispatch(action, input = {}) {
   if (action === 'cancel') { cancel(); return true; }
   await ready;
   switch (action) {
+    case 'speech': return speech.synthesize('voicevox', input?.text, input?.style);
+    case 'speech-stop': speech.close(); return true;
+
     case 'state': return state();
     case 'settings': return saveSettings(input);
+    case 'open-markdown-link': {
+      let url;
+      try { url = new URL(input.url); } catch { throw new Error('链接地址无效。'); }
+      if (!['https:', 'http:'].includes(url.protocol) || url.href.length > 2048) throw new Error('链接地址无效。');
+      await shell.openExternal(url.href);
+      return true;
+    }
     case 'import-dictionary': case 'select-dictionary': return changeDictionary(action, input);
     case 'detect-gpu': return engine.detect(true);
     case 'import': {
@@ -230,6 +249,8 @@ async function dispatch(action, input = {}) {
         if (result.canceled) return null;
         controller.signal.throwIfAborted();
         const book = await readBook(result.filePaths[0], { signal: controller.signal, parent: window });
+        const marks = book.epubMarks;
+        delete book.epubMarks;
         controller.signal.throwIfAborted(); cancel(); lastLookup = null;
         store.change(data => {
           const existing = data.books.find(item => item.name === book.name && item.kind === book.kind
@@ -241,8 +262,15 @@ async function dispatch(action, input = {}) {
               existing.sourceReadings = book.sourceReadings;
               existing.readingRevision = randomUUID();
             }
+            if (book.markdown) {
+              existing.markdown = book.markdown;
+              existing.readingRevision = randomUUID();
+            }
             if (book.metadata) existing.metadata = { ...book.metadata, ...existing.metadata };
+            if (book.epubSourcePath) existing.epubSourcePath = book.epubSourcePath;
           }
+          if (book.kind === 'EPUB') (existing ?? book).skippedEpubMarks =
+            (book.skippedEpubMarks ?? 0) + importEpubNotes(existing ?? book, marks, data.notes);
           data.current = existing?.id ?? book.id;
         });
         return state();
@@ -289,6 +317,35 @@ async function dispatch(action, input = {}) {
     }
     case 'level': { const selection = selected(input); return selection.level; }
     case 'save-note': store.saveNote(input); return state();
+    case 'export-annotated-epub': {
+      const book = store.data.books.find(item => item.id === input.bookID && item.kind === 'EPUB');
+      if (!book || exportingEPUB) return false;
+      exportingEPUB = true;
+      try {
+        let source = book.epubSourcePath;
+        if (!source || !(await fs.stat(source).catch(() => null))?.isFile()) {
+          const original = await dialog.showOpenDialog(window, { title: '选择原 EPUB 文件',
+            properties: ['openFile'], filters: [{ name: 'EPUB', extensions: ['epub'] }] });
+          if (original.canceled || !original.filePaths[0]) return false;
+          source = original.filePaths[0];
+        }
+        const result = await dialog.showSaveDialog(window, { title: '导出含批注的 EPUB',
+          defaultPath: `${path.basename(book.name, path.extname(book.name))}（含批注）.epub`,
+          filters: [{ name: 'EPUB', extensions: ['epub'] }] });
+        if (result.canceled || !result.filePath) return false;
+        const target = result.filePath;
+        if (await fs.realpath(source) === await fs.realpath(target).catch(() => path.resolve(target))) {
+          throw new Error('请选择另一个位置存放含批注的 EPUB。');
+        }
+        const bytes = await readEbook(source, { parent: window, timeoutMs: 60000, embedding: embeddingFor(book, store.data.notes) });
+        const temporary = `${target}.${randomUUID()}.tmp`;
+        try {
+          await fs.writeFile(temporary, bytes, { flag: 'wx' });
+          await fs.rename(temporary, target);
+        } finally { await fs.rm(temporary, { force: true }); }
+        return true;
+      } finally { exportingEPUB = false; }
+    }
     case 'delete-note': store.deleteNote(input.id); return state();
     case 'save-reading': {
       const target = selected(input);
@@ -309,10 +366,11 @@ async function dispatch(action, input = {}) {
     }
     case 'reading-annotations': {
       const book = store.book;
-      if (!book || book.id !== input.bookID || book.page !== input.page) return [];
-      const { highlightSavedWords = true, showReadingKana = true } = store.data.settings;
+      if (!book || book.id !== input.bookID || book.page !== input.page) return { readings: [], jlpt: [] };
+      const { highlightSavedWords = true, showReadingKana = true, highlightJLPTWords, jlptHighlightLevels } = store.data.settings;
       const saved = new Set(highlightSavedWords ? store.data.words.map(word => word.definition.head) : []);
-      return require('./readings.cjs').annotations(book, dictionary, saved, showReadingKana, resources());
+      return require('./readings.cjs').annotations(book, dictionary, saved, showReadingKana,
+        highlightJLPTWords ? jlptHighlightLevels : [], resources());
     }
     case 'word-at': {
       const book = store.book;
@@ -388,6 +446,11 @@ async function dispatch(action, input = {}) {
 }
 app.whenReady().then(async () => {
   store = new Store(app.getPath('userData')); dictionary = new Dictionary(); engine = new LocalEngine(resources());
+  const speechName = process.platform === 'win32' ? 'voicevox-worker.exe' : 'voicevox-worker';
+  speech = createLocalSpeech(path.join(resources(), 'voicevox-worker', speechName),
+    path.join(app.getPath('userData'), 'speech'), (_engine, status) => {
+      if (window && !window.isDestroyed()) window.webContents.send('speech-progress', status);
+    });
   ready = dictionary.load(resources()).then(async () => {
     const id = store.data.settings.dictionaryID;
     if (id) {
@@ -427,6 +490,6 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
   if (quitting) return;
-  event.preventDefault(); quitting = true; cancel(); importing?.abort(); download?.abort();
+  event.preventDefault(); quitting = true; speech?.close(); cancel(); importing?.abort(); download?.abort();
   Promise.resolve(engine?.stop()).finally(() => app.quit());
 });

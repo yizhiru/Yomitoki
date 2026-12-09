@@ -72,7 +72,9 @@ export function plainText(doc, stylesheets = [], anchors) {
       if (anchors) {
         const note = targets.get(node);
         if (note) anchors.notes.push({...note, at: anchors.offset});
-        anchors.offset += node.nodeValue.replace(/\s/g, '').length;
+        const length = node.nodeValue.replace(/\s/g, '').length;
+        if (length) anchors.leaves?.set(node, anchors.offset);
+        anchors.offset += length;
       }
       output.push(node.nodeValue); continue;
     }

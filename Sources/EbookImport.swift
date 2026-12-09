@@ -6,10 +6,36 @@ struct RubyAnchor {
     let surface: String
     let kana: String
 }
+struct MarkdownInline: Codable, Equatable {
+    let start: Int
+    let end: Int
+    let traits: [String]
+    let href: String?
+}
+
+struct MarkdownBlock: Codable, Equatable {
+    let kind: String
+    let depth: Int
+    let start: Int
+    let end: Int
+    let spans: [MarkdownInline]
+}
+
 struct EbookDocument {
     var ruby: [RubyAnchor] = []
     let sections: [String]
     var metadata: BookMetadata?
+    var marks: [EpubMark] = []
+    var skippedMarks: Int = 0
+    var patch: EpubPatch?
+    var markdown: [[MarkdownBlock]]?
+}
+
+struct EpubPatch: Decodable {
+    let offset: Int
+    let removeStart: Int
+    let removeEnd: Int
+    let tail: Data
 }
 
 /// Runs only our bundled parser in a disposable WebKit process; book markup is never displayed.
@@ -21,19 +47,53 @@ struct EbookDocument {
     }
 
     static func readDocument(_ url: URL, resources: URL? = nil, timeout: TimeInterval = 30) async throws -> EbookDocument {
+        let markdown = url.pathExtension.uppercased() == "MD"
+        return try await process(url, data: readData(url, markdown: markdown), resources: resources, timeout: timeout)
+    }
+
+    static func embed(_ url: URL, to destination: URL, request: EpubEmbedding, resources: URL? = nil) async throws {
+        guard url.resolvingSymlinksInPath().standardizedFileURL != destination.resolvingSymlinksInPath().standardizedFileURL else {
+            throw BookImport.Failure(message: "请选择另一个位置存放含批注的 EPUB。")
+        }
+        let data = try await readData(url)
+        let document = try await process(url, data: data, resources: resources, timeout: 60, embedding: request)
+        guard let patch = document.patch, patch.removeStart >= 0, patch.removeEnd >= patch.removeStart,
+              patch.offset >= patch.removeEnd, patch.offset <= data.count else {
+            throw BookImport.Failure(message: "生成的 EPUB 批注目录无效。")
+        }
+        try await Task.detached(priority: .userInitiated) {
+            var output = Data()
+            output.reserveCapacity(patch.removeStart + (patch.offset - patch.removeEnd) + patch.tail.count)
+            output.append(data.prefix(patch.removeStart))
+            output.append(data[patch.removeEnd..<patch.offset])
+            output.append(patch.tail)
+            try output.write(to: destination, options: .atomic)
+        }.value
+    }
+
+    private static func readData(_ url: URL, markdown: Bool = false) async throws -> Data {
         try Task.checkCancellation()
-        let data = try await Task.detached(priority: .userInitiated) {
+        return try await Task.detached(priority: .userInitiated) {
             let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard size <= maximumFileSize else { throw BookImport.Failure(message: "文件超过 300 MB，请先拆分。") }
+            let limit = markdown ? 10_000_000 : maximumFileSize
+            let failure = markdown ? "Markdown 文件超过 10 MB。" : "文件超过 300 MB，请先拆分。"
+            guard size <= limit else { throw BookImport.Failure(message: failure) }
             let data = try Data(contentsOf: url)
-            guard data.count <= maximumFileSize else { throw BookImport.Failure(message: "文件超过 300 MB，请先拆分。") }
+            guard data.count <= limit else { throw BookImport.Failure(message: failure) }
             return data
         }.value
+    }
+
+    private static func process(_ url: URL, data: Data, resources: URL? = nil, timeout: TimeInterval,
+                                embedding: EpubEmbedding? = nil) async throws -> EbookDocument {
         try Task.checkCancellation()
         guard let root = resources ?? Bundle.main.resourceURL?.appendingPathComponent("Ebook") else {
             throw BookImport.Failure(message: "内置电子书解析器缺失，请重新安装完整应用。")
         }
-        let job = EbookJob(root: root, data: data, name: url.lastPathComponent, kind: url.pathExtension.uppercased())
+        let request = try embedding.map { value in
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
+        }
+        let job = EbookJob(root: root, data: data, name: url.lastPathComponent, kind: url.pathExtension.uppercased(), embedding: request)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 job.start(timeout: timeout, continuation: continuation)
@@ -48,12 +108,14 @@ struct EbookDocument {
 @MainActor private final class EbookJob: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
     private static let assets: Set<String> = [
         "/ebook-import/host.html", "/ebook-import/compat.js", "/ebook-import/worker.mjs", "/ebook-import/mdx.mjs", "/ebook-import/yomitan.mjs", "/ebook-import/text.mjs", "/ebook-import/zip.mjs",
+        "/ebook-import/annotations.mjs", "/ebook-import/markdown.mjs", "/vendor/marked/marked.mjs",
         "/vendor/foliate/epub.js", "/vendor/foliate/epubcfi.js", "/vendor/foliate/mobi.js", "/vendor/fflate/fflate.mjs"
     ]
     private let root: URL
     private var data: Data?
     private let name: String
     private let kind: String
+    private let embedding: Any?
     private let host = UUID().uuidString.lowercased()
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<EbookDocument, Error>?
@@ -66,8 +128,8 @@ struct EbookDocument {
     private var importingDictionary: Bool { kind == "MDX" || kind == "ZIP" }
     private var hostURL: URL { URL(string: "yomitoki-ebook://\(host)/ebook-import/host.html")! }
 
-    init(root: URL, data: Data, name: String, kind: String) {
-        self.root = root; self.data = data; self.name = name; self.kind = kind
+    init(root: URL, data: Data, name: String, kind: String, embedding: Any?) {
+        self.root = root; self.data = data; self.name = name; self.kind = kind; self.embedding = embedding
     }
 
     func start(timeout: TimeInterval, continuation: CheckedContinuation<EbookDocument, Error>) {
@@ -102,7 +164,7 @@ struct EbookDocument {
                   offset += copy(await send({type: 'dictionary-input'}), offset);
                 }
               }
-              return { bytes: bytes.buffer, kind: value.kind, name: value.name };
+              return { bytes: bytes.buffer, kind: value.kind, name: value.name, embedding: value.embedding };
             },
             result: async value => {
               try {
@@ -114,7 +176,7 @@ struct EbookDocument {
                 }
                 await send({type: 'result', value});
               } catch {
-                send({type: 'result', value: {ok: false, error: '词典解析结果传输失败。'}}).catch(() => {});
+                send({type: 'result', value: {ok: false, error: '电子书解析结果传输失败。'}}).catch(() => {});
               }
             }
           }) });
@@ -154,6 +216,7 @@ struct EbookDocument {
         if body["type"] as? String == "input", !inputDelivered, let data {
             inputDelivered = true
             var input: [String: Any] = ["length": data.count, "kind": kind, "name": name]
+            if let embedding { input["embedding"] = embedding }
             if !importingDictionary {
                 input["base64"] = data.base64EncodedString()
                 self.data = nil
@@ -190,6 +253,10 @@ struct EbookDocument {
             let sections = dictionaryChunks
             dictionaryChunks.removeAll()
             finish(.success(EbookDocument(sections: sections)))
+        } else if value["ok"] as? Bool == true, embedding != nil, let payload = value["patch"],
+                  let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let patch = try? JSONDecoder().decode(EpubPatch.self, from: data) {
+            finish(.success(EbookDocument(sections: [], patch: patch)))
         } else if value["ok"] as? Bool == true, !importingDictionary, let sections = value["sections"] as? [String],
                   !sections.isEmpty, sections.count <= 10_000,
                   sections.reduce(0, { $0 + $1.utf16.count }) <= 10_000_000 {
@@ -201,7 +268,20 @@ struct EbookDocument {
                       let kana = item["kana"] as? String else { return nil }
                 return RubyAnchor(at: at, surface: surface, kana: kana)
             }
-            finish(.success(EbookDocument(ruby: ruby, sections: sections, metadata: metadata)))
+            let marks = (value["marks"] as? [[String: Any]]).flatMap { payload in
+                (try? JSONSerialization.data(withJSONObject: payload)).flatMap { try? JSONDecoder().decode([EpubMark].self, from: $0) }
+            } ?? []
+            var markdown: [[MarkdownBlock]]?
+            if kind == "MD", let payload = value["markdown"],
+               let data = try? JSONSerialization.data(withJSONObject: payload) {
+                markdown = try? JSONDecoder().decode([[MarkdownBlock]].self, from: data)
+            }
+            guard kind != "MD" || markdown?.count == sections.count else {
+                finish(.failure(BookImport.Failure(message: "Markdown 格式数据无法读取。")))
+                return
+            }
+            finish(.success(EbookDocument(ruby: ruby, sections: sections, metadata: metadata, marks: marks,
+                                          skippedMarks: value["skippedMarks"] as? Int ?? 0, markdown: markdown)))
         } else {
             let error = (value["error"] as? String).map { String($0.prefix(500)) } ?? "电子书解析失败，文件格式无效或内容过大。"
             finish(.failure(BookImport.Failure(message: error)))

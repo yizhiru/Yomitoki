@@ -1,0 +1,9 @@
+VOICEVOX Core 0.17.1 · MIT · https://github.com/VOICEVOX/voicevox_core
+VOICEVOX ONNX Runtime 1.23.2 · bundled TERMS.txt and third-party-notices.html
+VOICEVOX:四国めたん / VOICEVOX:ずんだもん / VOICEVOX:春日部つむぎ / VOICEVOX:雨晴はう
+The shared 0.vvm model and Open JTalk dictionary are downloaded on demand.
+Model terms https://github.com/VOICEVOX/voicevox_vvm/blob/0.17.1/TERMS.txt
+四国めたん・ずんだもん https://zunko.jp/con_ongen_kiyaku.html
+春日部つむぎ https://tsumugi-official.studio.site/rule
+雨晴はう https://amehau.com/rules/amehare-hau-rule
+Runtime preparation and model installation adapted from Kanji Islands.

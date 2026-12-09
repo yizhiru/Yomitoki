@@ -2,13 +2,38 @@ import AppKit
 import Combine
 import UniformTypeIdentifiers
 
+struct JLPTLevels: OptionSet {
+    let rawValue: Int
+    static let all = Self(rawValue: 0b11111)
+
+    subscript(level: Int) -> Bool {
+        get { contains(Self(rawValue: 1 << (level - 1))) }
+        set {
+            let option = Self(rawValue: 1 << (level - 1))
+            if newValue { insert(option) } else { remove(option) }
+        }
+    }
+}
+
+private struct AutomaticReading: Decodable {
+    struct Vocabulary: Decodable {
+        let start: Int
+        let end: Int
+        let levels: [Int]
+    }
+
+    let readings: [BookReading]
+    let jlpt: [Vocabulary]
+}
+
 private actor SudachiReader {
     let executable: URL
     init(resources: URL) { executable = resources.appendingPathComponent("sudachi-reader/sudachi-reader") }
-    func read(_ text: String) -> [BookReading]? {
+    func read(_ text: String, includeJLPT: Bool) -> AutomaticReading? {
         guard !Task.isCancelled, FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
         let process = Process(), input = Pipe(), output = Pipe()
         process.executableURL = executable
+        if includeJLPT { process.arguments = ["--annotations"] }
         process.standardInput = input
         process.standardOutput = output
         do {
@@ -21,7 +46,9 @@ private actor SudachiReader {
             let data = try output.fileHandleForReading.readToEnd() ?? Data()
             process.waitUntilExit()
             guard process.terminationStatus == 0 else { return nil }
-            return try JSONDecoder().decode([BookReading].self, from: data)
+            let decoder = JSONDecoder()
+            if includeJLPT, let page = try? decoder.decode(AutomaticReading.self, from: data) { return page }
+            return AutomaticReading(readings: try decoder.decode([BookReading].self, from: data), jlpt: [])
         } catch { return nil }
     }
 }
@@ -58,6 +85,8 @@ private actor SudachiReader {
     }
     @Published var selectedWord: String?
     @Published private(set) var importing = false
+    @Published private(set) var exportingEPUB = false
+    @Published var epubExported = false
     private var importTask: Task<Void, Never>?
     @Published var search = ""
     @Published var fontSize: CGFloat = 26
@@ -73,7 +102,7 @@ private actor SudachiReader {
     private let dictionaryFiles: ImportedDictionaryFiles
     private var importedDictionary: ImportedDictionaryIndex?
     private let sudachi: SudachiReader
-    private var automaticReadings: (revision: UUID, notes: [BookReading])?
+    private var automaticReadings: (revision: UUID, includesJLPT: Bool, page: AutomaticReading)?
     @Published private(set) var readingGeneration = 0
     let dictionary: Lexicon
     let preferences: DefinitionPreferences
@@ -162,18 +191,28 @@ private actor SudachiReader {
     }
     var book: Book { activeBook ?? .sample }
     var selectedSavedWord: SavedWord? { library.words.first { $0.id == selectedWord } }
-    private var annotationCache: (revision: UUID, saved: Set<String>, kana: Bool, values: [ReadingAnnotation])?
+    private var annotationCache: (revision: UUID, saved: Set<String>, kana: Bool,
+                                  jlpt: JLPTLevels, values: [ReadingAnnotation])?
 
-    func readingAnnotations(showSaved: Bool, showKana: Bool) -> [ReadingAnnotation] {
+    func readingAnnotations(showSaved: Bool, showKana: Bool, jlptLevels: JLPTLevels = []) -> [ReadingAnnotation] {
         let saved = showSaved ? Set(library.words.map { $0.definition.head }) : []
-        if let cache = annotationCache, cache.revision == revision, cache.saved == saved, cache.kana == showKana {
+        if let cache = annotationCache, cache.revision == revision, cache.saved == saved,
+           cache.kana == showKana, cache.jlpt == jlptLevels {
             return cache.values
         }
         let text = book.pages[book.page] as NSString
-        let auto = automaticReadings.flatMap { $0.revision == revision ? $0.notes : nil }
+        let auto = automaticReadings.flatMap { $0.revision == revision ? $0.page : nil }
         let legacy = (showKana && auto == nil) || !saved.isEmpty
             ? dictionary.readingAnnotations(text as String, tokens: tokens, saved: saved, showKana: showKana && auto == nil) : []
-        var values = legacy.filter(\.saved)
+        var values: [ReadingAnnotation] = []
+        if !jlptLevels.isEmpty, let auto {
+            for word in auto.jlpt where word.levels.contains(where: { jlptLevels[$0] }) {
+                guard word.start >= 0, word.end > word.start, word.end <= text.length else { continue }
+                let range = NSRange(location: word.start, length: word.end - word.start)
+                values.append(ReadingAnnotation(range: range, kana: "", saved: false, coreVocabulary: true))
+            }
+        }
+        values.append(contentsOf: legacy.filter(\.saved))
         if showKana {
             var occupied = IndexSet()
             func add(_ note: BookReading) {
@@ -200,23 +239,24 @@ private actor SudachiReader {
                 }
             }
             if let source = book.sourceReadings, source.indices.contains(book.page) { source[book.page].forEach(add) }
-            if let auto { auto.forEach(add) }
+            if let auto { auto.readings.forEach(add) }
             else {
                 for r in legacy where !r.kana.isEmpty {
                     add(BookReading(start: r.range.location, surface: text.substring(with: r.range), kana: r.kana))
                 }
             }
         }
-        annotationCache = (revision, saved, showKana, values)
+        annotationCache = (revision, saved, showKana, jlptLevels, values)
         return values
     }
 
-    func loadAutomaticReadings() async {
+    func loadAutomaticReadings(includeJLPT: Bool = false) async {
         let id = revision
-        guard activeBook != nil, automaticReadings?.revision != id,
-              let notes = await sudachi.read(book.pages[book.page]),
+        let cache = automaticReadings
+        guard activeBook != nil, cache?.revision != id || (includeJLPT && cache?.includesJLPT == false),
+              let page = await sudachi.read(book.pages[book.page], includeJLPT: includeJLPT),
               !Task.isCancelled, id == revision else { return }
-        automaticReadings = (id, notes)
+        automaticReadings = (id, includeJLPT, page)
         annotationCache = nil
         readingGeneration += 1
     }
@@ -346,7 +386,7 @@ private actor SudachiReader {
     }
 
     func saveNote(_ note: ReadingNote) -> Bool {
-        guard note.hasBody || note.hasExcerpt,
+        guard note.hasBody || note.hasExcerpt || note.type == .bookmark,
               let book = library.books.first(where: { $0.id == note.bookID }),
               book.pages.indices.contains(note.page) else { return false }
         var candidate = library
@@ -356,6 +396,62 @@ private actor SudachiReader {
             candidate.notes.insert(note, at: 0)
         }
         return persist(candidate)
+    }
+
+    func saveEPUBMark(_ kind: ReadingNoteKind, selection: NSRange? = nil) {
+        guard let book = activeBook, book.kind == "EPUB" else { return }
+        if kind == .bookmark { flushReadingProgress() }
+        let content = book.pages[book.page] as NSString
+        let offset = selection?.location ?? readingOffset
+        let stamp = ISO8601DateFormatter().string(from: .now)
+        if kind == .bookmark {
+            _ = saveNote(ReadingNote(bookID: book.id, page: book.page, excerpt: nil, body: "", kind: kind,
+                                     start: offset, end: offset, created: stamp))
+        } else if kind == .highlight, let selection, selection.location >= 0,
+                  selection.length > 0, NSMaxRange(selection) <= content.length {
+            let excerpt = content.substring(with: selection)
+            guard !EpubOffsets.compact(excerpt).isEmpty else { return }
+            _ = saveNote(ReadingNote(bookID: book.id, page: book.page, excerpt: excerpt,
+                                     body: "", kind: kind, start: selection.location, end: NSMaxRange(selection),
+                                     color: "yellow", created: stamp))
+        }
+    }
+
+    func epubHighlights() -> [NSRange] {
+        guard let book = activeBook, book.kind == "EPUB" else { return [] }
+        let length = book.pages[book.page].utf16.count
+        return library.notes.compactMap { note in
+            note.bookID == book.id ? note.highlightRange(page: book.page, length: length) : nil
+        }
+    }
+
+    func exportAnnotatedEPUB(_ book: Book) {
+        guard book.kind == "EPUB", !exportingEPUB else { return }
+        var source = book.epubSourcePath.map { URL(fileURLWithPath: $0) }
+        if source.map({ FileManager.default.isReadableFile(atPath: $0.path) }) != true {
+            let picker = NSOpenPanel()
+            picker.title = "选择原 EPUB 文件"
+            picker.allowedContentTypes = [UTType(filenameExtension: "epub") ?? .data]
+            guard picker.runModal() == .OK else { return }
+            source = picker.url
+        }
+        guard let source else { return }
+        let picker = NSSavePanel()
+        picker.title = "导出含批注的 EPUB"
+        picker.prompt = "导出"
+        picker.allowedContentTypes = [UTType(filenameExtension: "epub") ?? .data]
+        picker.nameFieldStringValue = "\(book.filenameTitle)（含批注）.epub"
+        guard picker.runModal() == .OK, let destination = picker.url else { return }
+        let notes = library.notes.filter { $0.bookID == book.id }
+        exportingEPUB = true
+        Task {
+            defer { exportingEPUB = false }
+            do {
+                let request = try EpubOffsets(book.pages).embedding(book: book, notes: notes)
+                try await EbookImport.embed(source, to: destination, request: request)
+                epubExported = true
+            } catch { failure = error.localizedDescription }
+        }
     }
 
     func deleteNote(_ id: UUID) {
@@ -687,19 +783,41 @@ private actor SudachiReader {
         importTask = Task {
             defer { importing = false; importTask = nil }
             do {
-                let new = try await BookImport.read(url, ebookResources: ebookResources)
+                var new = try await BookImport.read(url, ebookResources: ebookResources)
+                let marks = new.epubMarks ?? []
+                new.epubMarks = nil
                 try Task.checkCancellation()
                 flushReadingProgress()
                 var candidate = library
-                if let index = candidate.books.firstIndex(where: { $0.name == new.name && $0.pages == new.pages }) {
+                let index: Int
+                if let existing = candidate.books.firstIndex(where: { $0.name == new.name && $0.kind == new.kind && $0.pages == new.pages }) {
+                    index = existing
                     candidate.books[index].removedFromShelf = nil
                     if let notes = new.sourceReadings { candidate.books[index].sourceReadings = notes }
+                    if let markdown = new.markdown { candidate.books[index].markdown = markdown }
+                    if let source = new.epubSourcePath { candidate.books[index].epubSourcePath = source }
                     let metadata = candidate.books[index].metadata ?? BookMetadata()
                     candidate.books[index].metadata = metadata.fillingMissing(from: new.metadata)
                     candidate.current = candidate.books[index].id
                 } else {
+                    index = candidate.books.count
                     candidate.books.append(new)
                     candidate.current = new.id
+                }
+                var skipped = new.skippedEpubMarks ?? 0
+                if !marks.isEmpty {
+                    let offsets = EpubOffsets(new.pages)
+                    var known = Set(candidate.books[index].importedEpubIDs ?? [])
+                    known.formUnion(candidate.notes.filter { $0.bookID == candidate.books[index].id }.map {
+                        $0.epubID ?? "urn:uuid:\($0.id.uuidString.lowercased())"
+                    })
+                    for mark in marks where !known.contains(mark.id) {
+                        if let note = offsets.note(mark, bookID: candidate.books[index].id) {
+                            candidate.notes.insert(note, at: 0)
+                            known.insert(mark.id)
+                        } else { skipped += 1 }
+                    }
+                    candidate.books[index].importedEpubIDs = known.sorted()
                 }
                 if persist(candidate) {
                     modelChat.dismiss()
@@ -709,6 +827,7 @@ private actor SudachiReader {
                     lookup = nil
                     inNotebook = false
                     refreshTokens()
+                    if skipped > 0 { failure = "正文已导入，有 \(skipped) 条内嵌批注无法读取或定位。" }
                 }
             } catch is CancellationError {
                 // Cancellation preserves the current book and all saved data.

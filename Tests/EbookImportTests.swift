@@ -118,6 +118,28 @@ private func compact(_ text: String) -> String { String(text.filter { !$0.isWhit
         try require(range.location != NSNotFound, "Imported body available to reader")
         try require(state.book.sourceReadings?[0].contains(BookReading(start: range.location, surface: "喫茶店", kana: "きっさてん")) == true,
                     "Author ruby retains section UTF-16 offset")
+        let epub = state.book
+        state.saveEPUBMark(.highlight, selection: range)
+        state.saveEPUBMark(.bookmark, selection: range)
+        try require(state.saveNote(ReadingNote(bookID: epub.id, page: 0, excerpt: "喫茶店", body: "内嵌笔记",
+                                              start: range.location, end: NSMaxRange(range))), "Save EPUB note")
+        let annotated = directory.appendingPathComponent("日本語（含批注）.epub")
+        let request = try EpubOffsets(epub.pages).embedding(book: epub, notes: state.library.notes.filter { $0.bookID == epub.id })
+        try await EbookImport.embed(ruby, to: annotated, request: request, resources: ebook)
+        state.failure = nil
+        state.importBook(annotated, ebookResources: ebook)
+        try await wait(state)
+        let imported = state.library.notes.filter { $0.bookID == state.book.id }
+        try require(state.failure == nil && state.book.pages == epub.pages,
+                    "Annotated EPUB retains the original body: " + (state.failure ?? "body changed"))
+        try require(imported.count == 3 && Set(imported.map(\.type)) == [.note, .highlight, .bookmark],
+                    "Round trip retains all three EPUB annotation types")
+        try require(imported.allSatisfy { $0.start == range.location } &&
+                    imported.contains { $0.body == "内嵌笔记" && $0.excerpt == "喫茶店" }, "Round trip retains exact text and bookmark offset")
+        state.importBook(annotated, ebookResources: ebook)
+        try await wait(state)
+        try require(state.library.notes.filter { $0.bookID == state.book.id }.count == 3, "Repeated EPUB import does not duplicate marks")
+        state.openBook(epub.id)
         await state.loadAutomaticReadings()
         try require(state.readingGeneration > 0, "Bundled Sudachi produced readings")
         let correction = BookReading(start: range.location, surface: "喫茶店", kana: "さてん")
@@ -159,6 +181,33 @@ private func compact(_ text: String) -> String { String(text.filter { !$0.isWhit
         // A killed parser must not interfere with the next disposable WebKit instance.
         let recovered = try await BookImport.read(ruby, ebookResources: ebook)
         try require(recovered.pages == state.book.pages, "Import did not recover after cancellation/timeout")
+        let markdownURL = directory.appendingPathComponent("読書記録.md")
+        try """
+        # 読書記録
+
+        😀 **喫茶店**で *静かに* 本を読む。
+
+        > 窓際の席。
+
+        - 最初の項目
+
+        ```swift
+        let text = "**字面**"
+        ```
+        """.write(to: markdownURL, atomically: true, encoding: .utf8)
+        state.importBook(markdownURL, ebookResources: ebook)
+        try await wait(state)
+        let markdown = state.book.markdown?.first ?? []
+        try require(state.book.kind == "MD" && markdown.first?.kind == "heading" &&
+                    markdown.contains { $0.kind == "quote" } && markdown.contains { $0.kind == "code" },
+                    "Markdown parses into structured blocks through bundled WebKit")
+        let paragraph = markdown.first { $0.kind == "paragraph" }!
+        let emphasis = paragraph.spans.first { $0.traits == ["strong"] }!
+        let text = state.book.pages[0] as NSString
+        let selected = NSRange(location: paragraph.start + emphasis.start, length: emphasis.end - emphasis.start)
+        try require(text.substring(with: selected) == "喫茶店" && state.choose(selected.location) != nil,
+                    "Markdown formatting preserves UTF-16 offsets for reading operations")
+        try require(text.contains(#"let text = "**字面**""#), "Markdown preserves fenced code")
         // Preserve PDF text extraction while replacing only the ebook implementation.
         let pdf = directory.appendingPathComponent("日本語 PDF.pdf")
         let output = NSMutableData()
@@ -179,7 +228,7 @@ private func compact(_ text: String) -> String { String(text.filter { !$0.isWhit
         let payload: [String: Any] = [
             "platform": "macOS", "osVersion": ProcessInfo.processInfo.operatingSystemVersionString,
             "resourcePath": resources.path, "bundledResourceLookup": bundled, "results": results,
-            "checks": ["legacyWebKitGrouping", "fixtureHashes", "chapterOrder", "unicode", "ruby", "hiddenContent", "longBookNavigation", "duplicateImport", "dictionaryLookup", "notebookSave", "restartRestore", "earlyCancellation", "runningCancellation", "navigationCancellation", "timeout", "preCancelledTask", "missingResources", "recovery", "pdf", "noVisibleParserWindow"]
+            "checks": ["legacyWebKitGrouping", "fixtureHashes", "chapterOrder", "unicode", "ruby", "hiddenContent", "longBookNavigation", "duplicateImport", "embeddedAnnotations", "dictionaryLookup", "notebookSave", "restartRestore", "earlyCancellation", "runningCancellation", "navigationCancellation", "timeout", "preCancelledTask", "missingResources", "recovery", "markdown", "pdf", "noVisibleParserWindow"]
         ]
         try FileManager.default.createDirectory(at: report.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]).write(to: report)

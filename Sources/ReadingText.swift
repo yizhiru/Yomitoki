@@ -122,6 +122,7 @@ struct ReadingText: NSViewRepresentable {
     let onTranslation: (NSRange) -> Void
     let selectionLevel: (NSRange) -> TranslationSelection.Level?
     let onSentenceAnalysis: (NSRange) -> Void
+    var onSpeech: (NSRange) -> Void = { _ in }
     var onModelChat: (NSRange) -> Void = { _ in }
     var onEditReading: ((NSRange) -> Void)?
     var searchHighlight: NSRange?
@@ -132,6 +133,8 @@ struct ReadingText: NSViewRepresentable {
     var onReadingProgress: ((Int, UUID) -> Void)?
 
     var annotations: [ReadingAnnotation] = []
+    var epubHighlights: [NSRange] = []
+    var markdown: [MarkdownBlock]?
     var horizontalInset: CGFloat = 4
 
     final class RubyLineBreaks: NSObject, NSLayoutManagerDelegate {
@@ -173,7 +176,8 @@ struct ReadingText: NSViewRepresentable {
         var onTranslation: (NSRange) -> Void = { _ in }
         var selectionLevel: (NSRange) -> TranslationSelection.Level? = { _ in nil }
         var onSentenceAnalysis: (NSRange) -> Void = { _ in }
-        var onModelChat: (NSRange) -> Void = { _ in }
+        var onSpeech: (NSRange) -> Void = { _ in }
+    var onModelChat: (NSRange) -> Void = { _ in }
         var onEditReading: ((NSRange) -> Void)?
         var updating = false
         var revision: UUID?
@@ -186,6 +190,7 @@ struct ReadingText: NSViewRepresentable {
         var pagination: ReadingPagination?
         var attributedText = NSAttributedString()
         var annotations: [ReadingAnnotation] = []
+        var epubHighlights: [NSRange] = []
         var requestedReadingOffset: Int?
         var appliedReadingOffset: Int?
         var onReadingProgress: ((Int, UUID) -> Void)?
@@ -326,6 +331,7 @@ struct ReadingText: NSViewRepresentable {
                 let screenRect = window.convertToScreen(view.convert(rect, to: nil))
                 let frame = window.screen?.visibleFrame ?? screenRect.insetBy(dx: -400, dy: -200)
                 var buttons = (self.selectionLevel(range)?.actions ?? []).map { self.button(for: $0) }
+                buttons.append(self.button("朗读", symbol: "speaker.wave.2", action: #selector(self.speakSelection)))
                 let surface = (view.string as NSString).substring(with: range)
                 if self.onEditReading != nil, range.length <= 80,
                    surface.range(of: #"\p{Han}"#, options: .regularExpression) != nil,
@@ -407,6 +413,11 @@ struct ReadingText: NSViewRepresentable {
             selectionLevel(range)?.actions.contains(action) == true
         }
 
+        @objc private func speakSelection() {
+            guard let range = actionRange else { return }
+            dismissActions()
+            onSpeech(range)
+        }
         @objc private func editReading() {
             guard let range = actionRange else { return }
             dismissActions()
@@ -465,6 +476,7 @@ struct ReadingText: NSViewRepresentable {
         let view = ReadingTextView(frame: scroll.contentView.bounds)
         view.isEditable = false
         view.isSelectable = true
+        view.linkTextAttributes = [.foregroundColor: AppTheme.accentColor, .underlineStyle: NSUnderlineStyle.single.rawValue]
         view.drawsBackground = false
         view.isVerticallyResizable = true
         view.isHorizontallyResizable = false
@@ -483,6 +495,63 @@ struct ReadingText: NSViewRepresentable {
     }
     static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) { coordinator.stopObserving() }
 
+    private func styleMarkdown(_ blocks: [MarkdownBlock], in text: NSMutableAttributedString,
+                               base: NSFont, paragraph: NSParagraphStyle) {
+        for block in blocks {
+            guard block.start >= 0, block.end > block.start, block.end <= text.length else { continue }
+            let range = NSRange(location: block.start, length: block.end - block.start)
+            let style = paragraph.mutableCopy() as! NSMutableParagraphStyle
+            var font = base
+            switch block.kind {
+            case "heading":
+                let scale: CGFloat = block.depth == 1 ? 1.46 : block.depth == 2 ? 1.22 : 1.08
+                font = .systemFont(ofSize: round(base.pointSize * scale), weight: .semibold)
+                style.lineSpacing = max(3, paragraph.lineSpacing)
+            case "quote":
+                style.headIndent = 16
+                style.firstLineHeadIndent = 16
+                text.addAttribute(.foregroundColor, value: AppTheme.markdownSecondaryColor, range: range)
+            case "list":
+                style.firstLineHeadIndent = CGFloat(min(max(block.depth, 0), 4)) * 16
+                style.headIndent = style.firstLineHeadIndent + base.pointSize
+            case "code", "table", "tableHeading":
+                font = .monospacedSystemFont(ofSize: max(14, base.pointSize * 0.82),
+                                           weight: block.kind == "tableHeading" ? .semibold : .regular)
+                style.lineSpacing = max(3, paragraph.lineSpacing)
+                text.addAttribute(.backgroundColor, value: AppTheme.markdownCodeColor, range: range)
+                style.headIndent = 8
+                style.firstLineHeadIndent = 8
+            case "rule":
+                text.addAttribute(.foregroundColor, value: AppTheme.markdownSecondaryColor, range: range)
+                font = .systemFont(ofSize: max(14, base.pointSize * 0.75))
+            default:
+                break
+            }
+            text.addAttributes([.font: font, .paragraphStyle: style], range: range)
+            for span in block.spans {
+                guard span.start >= 0, span.end > span.start, span.end <= range.length else { continue }
+                let inline = NSRange(location: block.start + span.start, length: span.end - span.start)
+                var displayFont = font
+                if span.traits.contains("code") {
+                    displayFont = .monospacedSystemFont(ofSize: font.pointSize * 0.88, weight: .regular)
+                    text.addAttribute(.backgroundColor, value: AppTheme.markdownCodeColor, range: inline)
+                }
+                if span.traits.contains("strong") { displayFont = NSFontManager.shared.convert(displayFont, toHaveTrait: .boldFontMask) }
+                if span.traits.contains("em") {
+                    let italic = NSFontManager.shared.convert(displayFont, toHaveTrait: .italicFontMask)
+                    if italic == displayFont { text.addAttribute(.obliqueness, value: 0.15, range: inline) }
+                    displayFont = italic
+                }
+                if span.traits.contains("del") { text.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: inline) }
+                if span.traits.contains("image") { text.addAttribute(.foregroundColor, value: AppTheme.markdownSecondaryColor, range: inline) }
+                if let href = span.href, let url = URL(string: href), ["https", "http"].contains(url.scheme) {
+                    text.addAttribute(.link, value: url, range: inline)
+                }
+                text.addAttribute(.font, value: displayFont, range: inline)
+            }
+        }
+    }
+
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let view = scroll.documentView as? ReadingTextView, let storage = view.textStorage else { return }
         let coordinator = context.coordinator
@@ -491,6 +560,7 @@ struct ReadingText: NSViewRepresentable {
         defer { coordinator.updating = false }
         let newPage = coordinator.revision != revision
         let newText = newPage || coordinator.fontSize != fontSize || coordinator.annotations != annotations
+            || coordinator.epubHighlights != epubHighlights
         let kanaSpace = annotations.contains { !$0.kana.isEmpty } ? ceil(fontSize * 0.65) : 0
         let verticalInset = max(12, kanaSpace)
         view.showsKana = kanaSpace > 0
@@ -498,24 +568,33 @@ struct ReadingText: NSViewRepresentable {
         if view.textContainerInset != inset { view.textContainerInset = inset }
         if newText {
             let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = max(10, kanaSpace + 3)
-            paragraph.paragraphSpacing = 7
+            paragraph.lineSpacing = max(markdown == nil ? 10 : 5, kanaSpace + 3)
+            paragraph.paragraphSpacing = markdown == nil ? 7 : 0
             paragraph.paragraphSpacingBefore = kanaSpace
             let font = NSFont(name: "HiraginoSans-W3", size: fontSize) ?? .systemFont(ofSize: fontSize)
             let text = NSMutableAttributedString(
                 string: bodyText.isEmpty ? "此页没有可提取的文字。" : bodyText,
                 attributes: [.font: font, .foregroundColor: AppTheme.textColor, .paragraphStyle: paragraph])
+            if let markdown { styleMarkdown(markdown, in: text, base: font, paragraph: paragraph) }
+            for annotation in annotations where annotation.coreVocabulary {
+                text.addAttribute(.backgroundColor, value: AppTheme.jlptHighlightColor, range: annotation.range)
+            }
             for annotation in annotations {
                 if !annotation.kana.isEmpty {
                     text.addAttributes([ReadingTextView.kanaAttribute: annotation.kana, ReadingTextView.kanaStart: annotation.range.location], range: annotation.range)
                 }
                 if annotation.saved {
+                    text.removeAttribute(.backgroundColor, range: annotation.range)
                     text.addAttributes([.underlineStyle: NSUnderlineStyle.single.rawValue,
                                         .underlineColor: AppTheme.accentColor,
                                         .foregroundColor: AppTheme.accentColor], range: annotation.range)
                 }
             }
+            for range in epubHighlights {
+                text.addAttribute(.backgroundColor, value: AppTheme.epubHighlightColor, range: range)
+            }
             coordinator.annotations = annotations
+            coordinator.epubHighlights = epubHighlights
             coordinator.attributedText = text
         }
         if let pageSize, newText || coordinator.pageSize != pageSize {
@@ -557,6 +636,7 @@ struct ReadingText: NSViewRepresentable {
         coordinator.selectionLevel = { selectionLevel(sourceRange($0)) }
         coordinator.onSentenceAnalysis = { onSentenceAnalysis(sourceRange($0)) }
         coordinator.onModelChat = { onModelChat(sourceRange($0)) }
+        coordinator.onSpeech = { onSpeech(sourceRange($0)) }
         view.setAccessibilityLabel(singleClickLookupEnabled
             ? "日语正文，单击自动查词，选词可查释义，句段可本地翻译，单句可长句分析，按 ⌘C 复制"
             : "日语正文，选词可查释义，句段可本地翻译，单句可长句分析，按 ⌘C 复制")
@@ -599,7 +679,14 @@ struct ReadingText: NSViewRepresentable {
             .flatMap { $0.length > 0 ? localRange($0) : nil }
         let selection = match ?? selection.flatMap(localRange)
         if coordinator.selection != selection || coordinator.searchMatch != match {
-            if let old = coordinator.selection, NSMaxRange(old) <= storage.length { storage.removeAttribute(.backgroundColor, range: old) }
+            if let old = coordinator.selection, NSMaxRange(old) <= storage.length {
+                let original = NSRange(location: visible.location + old.location, length: old.length)
+                coordinator.attributedText.enumerateAttribute(.backgroundColor, in: original) { color, range, _ in
+                    let local = NSRange(location: range.location - visible.location, length: range.length)
+                    if let color { storage.addAttribute(.backgroundColor, value: color, range: local) }
+                    else { storage.removeAttribute(.backgroundColor, range: local) }
+                }
+            }
             if let selection, NSMaxRange(selection) <= storage.length {
                 storage.addAttribute(.backgroundColor,
                     value: match == nil ? AppTheme.selectionColor : NSColor(calibratedRed: 1, green: 0.86, blue: 0.49, alpha: 1),

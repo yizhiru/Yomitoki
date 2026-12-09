@@ -83,6 +83,8 @@ def bundle_runtime(backend, licence):
 
 def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
+    from bundle_speech import bundle as bundle_speech
+    bundle_speech(OUTPUT)
     from bundle_readings import bundle
     bundle(OUTPUT)
     CACHE.mkdir(parents=True, exist_ok=True)
