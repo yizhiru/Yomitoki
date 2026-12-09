@@ -25,7 +25,8 @@ swiftc -module-cache-path "$PWD/.build/swift-cache" \
     -target "$(uname -m)-apple-macosx14.0" \
     Sources/Core.swift Sources/EbookImport.swift Sources/PartsOfSpeech.swift Sources/ModelDefinitions.swift Sources/DefinitionCache.swift Sources/TranslationSelection.swift Sources/TranslationMirrors.swift Sources/LocalTranslation.swift Sources/ModelChat.swift Sources/SentenceAnalysis.swift Sources/ImportedDictionaries.swift Sources/ReaderState.swift Tests/ReaderStateTests.swift \
     -lsqlite3 -framework Security -o .build/reader-tests
-.build/reader-tests
+python3 scripts/bundle_ebooks.py .build/reader-test-resources.app
+.build/reader-tests "$PWD/.build/reader-test-resources.app/Contents/Resources/Ebook"
 swiftc -module-cache-path "$PWD/.build/swift-cache" \
     -target "$(uname -m)-apple-macosx14.0" \
     Sources/TranslationSelection.swift Sources/Theme.swift Sources/ReadingText.swift Sources/Core.swift Sources/EbookImport.swift Sources/PartsOfSpeech.swift Tests/ReadingInteractionTests.swift -lsqlite3 -o .build/interaction-tests

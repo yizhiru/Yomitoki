@@ -71,6 +71,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Installed Sudachi helper failed' }
           $env:CALIBRE_CONFIG_DIRECTORY = Join-Path $env:RUNNER_TEMP 'No Calibre Configuration'
           if (Get-ChildItem $destination -Recurse -Filter '*.gguf') { throw 'Model weights must not be bundled' }
+          python ../scripts/verify_speech.py (Join-Path $destination 'resources/reading')
+          if ($LASTEXITCODE -ne 0) { throw 'Installed VOICEVOX synthesis failed' }
           $env:YOMITOKI_EXECUTABLE = $executable
           npm run test:ui -- --output=test-results/installed
           if ($LASTEXITCODE -ne 0) { throw 'Installed application tests failed' }

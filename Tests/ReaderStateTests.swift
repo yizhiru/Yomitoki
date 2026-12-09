@@ -260,9 +260,12 @@ private func require(_ condition: @autoclosure () -> Bool, _ message: String) th
         try Data("\u{FEFF}日本語の文章。\r\n\r\n次の段落。".utf8).write(to: textFile)
         try "# 日本語\n文章。".data(using: .utf16)!.write(to: markdownFile)
         let textBook = try await BookImport.read(textFile)
-        let markdownBook = try await BookImport.read(markdownFile)
+        let parserResources = CommandLine.arguments.dropFirst().first.map { URL(fileURLWithPath: $0) }
+        let markdownBook = try await BookImport.read(markdownFile, ebookResources: parserResources)
         try require(textBook.kind == "TXT" && textBook.pages.joined().contains("日本語の文章。"), "UTF-8 BOM TXT import")
-        try require(markdownBook.kind == "MD" && markdownBook.pages.joined().contains("# 日本語"), "UTF-16 Markdown import")
+        try require(markdownBook.kind == "MD" && markdownBook.pages.joined().contains("日本語")
+                    && !markdownBook.pages.joined().contains("# 日本語")
+                    && markdownBook.markdown?.first?.first?.kind == "heading", "UTF-16 Markdown import retains heading formatting")
         try Data([0xff, 0xff]).write(to: textFile)
         do {
             _ = try await BookImport.read(textFile)
