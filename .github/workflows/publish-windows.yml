@@ -7,7 +7,7 @@ on:
         required: true
       tag:
         description: Existing draft release tag
-        default: v0.2.0
+        default: v1.0.0
         required: true
 permissions:
   contents: read

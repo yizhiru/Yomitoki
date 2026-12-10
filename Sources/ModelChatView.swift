@@ -4,7 +4,9 @@ struct ModelChatView: View {
     @ObservedObject var chat: ModelChatState
     @ObservedObject var preferences: DefinitionPreferences
     let fontSize: Double
+    let analysisAction: (ModelChatContext) -> (() -> Void)?
     var returnTitle = "返回词典"
+    @ViewState private var analyze: (() -> Void)?
     @FocusState private var composing: Bool
     private let accent = AppTheme.accent
 
@@ -37,13 +39,24 @@ struct ModelChatView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity).font(AppTheme.interfaceFont).tint(accent)
+        .onChange(of: chat.current?.context, initial: true) { _, context in
+            analyze = context.flatMap(analysisAction)
+        }
         .onAppear { composing = true }
         .onChange(of: chat.activeID) { _, _ in composing = true }
     }
 
     private func context(_ context: ModelChatContext) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("讨论选文").font(.system(size: 13, weight: .semibold)).foregroundStyle(accent)
+            HStack {
+                Text("讨论选文").font(.system(size: 13, weight: .semibold)).foregroundStyle(accent)
+                Spacer(minLength: 4)
+                if let analyze {
+                    Button("长句分析", action: analyze)
+                        .buttonStyle(AppActionButtonStyle())
+                        .disabled(chat.sending)
+                }
+            }
             DisclosureGroup {
                 ScrollView {
                     Text(context.selectedText).font(.system(size: 15)).lineSpacing(5)

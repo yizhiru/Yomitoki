@@ -87,6 +87,9 @@ h2 { font-size:23px; margin:0; font-weight:650; } h3 { font-size:15px; margin:0 
 #reading-more-actions button { display:block; width:100%; text-align:left; background:transparent; }
 #reading-more-actions button:hover { background:var(--wash); }
 #reading-scroll { overflow:auto; flex:1; }
+#pdf-area { flex:1; min-height:0; position:relative; background:var(--surface); }
+#pdf-scroll { position:absolute; inset:0; overflow:auto; }
+#pdf-scroll:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
 #reader { max-width:calc(var(--reading-measure) + 2 * var(--reading-inset)); margin-inline:auto; padding:var(--reading-top) var(--reading-inset) 48px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:var(--font); line-height:1.95; font-family:"Yu Gothic UI","Meiryo","Microsoft YaHei",sans-serif; cursor:text; user-select:text; }
 #reader.markdown { white-space:normal; line-height:1.65; }
 #reader.markdown > * { margin:0 0 .78em; white-space:pre-wrap; }
@@ -119,10 +122,19 @@ h2 { font-size:23px; margin:0; font-weight:650; } h3 { font-size:15px; margin:0 
 ::selection { background:var(--wash-hover); } #detail { overflow:auto; min-width:0; background:var(--surface); } #detail-body { padding:26px 22px; font-size:var(--definition); line-height:1.75; overflow-wrap:anywhere; }
 #detail-body h2 { font-size:calc(var(--definition) * 1.45); }#detail-body h3 { margin:25px 0 10px; font-size:var(--definition); }#detail-body p { white-space:pre-wrap; margin:10px 0; } .reading { color:var(--muted); font-size:var(--definition); }.pos { font-size:14px; color:var(--muted); }
 .definition-heading { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 12px; }
+.chat-heading { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+.chat-heading button { font-size:13px; }
+#detail-body .chat-source { max-height:8em; overflow:auto; color:var(--muted); }
+.definition-term { display:inline-flex; align-items:center; gap:10px; min-width:0; max-width:100%; }
+.save-word { display:inline-grid; place-items:center; width:34px; height:34px; padding:0; flex:none; }
+.definition-heading-actions { display:inline-flex; align-items:center; gap:8px; }
 #detail-body .reading-guide-title { font-size:22px; }
 .word-context { background:var(--paper); padding:10px 12px; border-inline-start:1px solid var(--control-line); border-radius:6px; }
 #detail-body .word-context h3 { color:var(--accent); font-size:13px; margin:0 0 4px; }
 .word-context blockquote { margin:0; font-size:max(14px,calc(var(--definition) - 3px)); line-height:1.6; }
+.word-context-footer { display:flex; align-items:flex-end; justify-content:space-between; gap:10px; margin-top:8px; padding-top:8px; border-top:1px solid var(--line); }
+.word-citation { display:grid; gap:3px; min-width:0; color:var(--muted); font-size:13px; line-height:1.45; }
+.word-context-footer button { flex:none; font-size:13px; }
 .word-context mark { background:var(--wash); color:var(--accent); border-radius:3px; font-weight:700; }
 .word-context .short-word { white-space:nowrap; }
 .query-progress { padding:12px; margin-bottom:14px; background:var(--rail); border-radius:8px; }
@@ -144,6 +156,10 @@ h2 { font-size:23px; margin:0; font-weight:650; } h3 { font-size:15px; margin:0 
 .dictionary-sense { display:grid; gap:12px; margin:14px 0; padding:13px; border:1px solid var(--line); border-radius:8px; background:var(--paper); }
 .dictionary-sense h4, .dictionary-sense-group { margin:0; font-size:13px; font-weight:600; color:var(--accent); }
 .dictionary-sense-group { margin-top:16px; }
+.dictionary-category { margin-block:12px; }
+.dictionary-category > summary { padding-block:4px; cursor:pointer; color:var(--accent); font-size:max(18px,calc(var(--definition) - 1px)); line-height:1.45; font-weight:650; }
+.dictionary-category > summary::marker { font-size:.75em; }
+.dictionary-category > summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:3px; }
 .dictionary-meaning { display:grid; gap:10px; }
 .dictionary-language { display:grid; grid-template-columns:24px minmax(0,1fr); gap:8px; align-items:baseline; }
 .dictionary-language > span { padding:3px 0; border-radius:5px; background:var(--wash); color:var(--accent); font-size:12px; font-weight:700; line-height:1.25; text-align:center; }
@@ -167,11 +183,11 @@ dialog::backdrop { background:#282a3a55; }
 .dialog-heading { display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; }
 #reading-edit { width:min(360px,90vw); }
 #book-info-dialog { width:min(480px,90vw); }
-#book-context-menu {
+#book-context-menu, #reading-context-menu {
   position:fixed; inset:auto; margin:0; padding:4px; border:1px solid var(--control-line);
   border-radius:10px; background:var(--paper); box-shadow:0 4px 16px #282a3a26;
 }
-#book-context-info { display:block; min-width:112px; text-align:left; }
+#book-context-info, #reading-context-menu button { display:block; min-width:112px; text-align:left; }
 #book-context-remove { display:block; width:100%; margin-top:4px; color:#9b302b; text-align:left; }
 #reading-empty { padding:24px; }
 #book-statistics { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:4px 16px; }
@@ -241,10 +257,13 @@ fieldset { border:1px solid var(--line); border-radius:6px; margin:20px 0; paddi
 #note-error { color:#a32b23; }
 
 /* Keep long examples and speech status usable in the minimum window. */
-.speech-button { flex-shrink:0; white-space:nowrap; }
-.dictionary-examples li { display:flex; flex-wrap:wrap; align-items:flex-start; gap:4px 8px; }
-.dictionary-examples .example-japanese { flex:1 1 140px; min-width:0; }
-.dictionary-examples .example-chinese { flex-basis:100%; }
+.speech-symbols { position:absolute; }
+.speech-button, .selection-icon {
+  display:inline-grid; place-items:center; flex:none; width:34px; height:34px; min-height:34px;
+  padding:0; background:transparent;
+}
+.dictionary-examples li { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; column-gap:8px; }
+.dictionary-examples .example-chinese { grid-column:1 / -1; }
 #speech-status { position:static; flex-shrink:0; z-index:100;
   display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; padding:10px 14px;
   border-top:1px solid var(--line); background:var(--surface); color:var(--ink); }

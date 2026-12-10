@@ -39,7 +39,8 @@ compile_preview() {
 }
 
 install_preview() {
-    # The engine and dictionary remain in the existing bundle.
+    # Remove the retired translation runtime from previews built with earlier versions.
+    rm -rf "$app/Contents/Helpers/llama-server" "$app/Contents/Frameworks/llama" "$app/Contents/Resources/Runtime"
     python3 scripts/bundle_readings.py "$app/Contents/Resources"
     python3 scripts/bundle_speech.py "$app/Contents/Resources"
     python3 scripts/bundle_ebooks.py "$app"

@@ -8,7 +8,6 @@ const { Store, exportWords } = require('../src/store.cjs');
 const { Dictionary, selectionLevel } = require('../src/dictionary.cjs');
 const { endpoint, completion, decodeAnalysis, decodeDefinition } = require('../src/models.cjs');
 const { paginate, readBook } = require('../src/imports.cjs');
-const { validateModel, MODEL } = require('../src/translation.cjs');
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), 'yomitoki-test-'));
 
 test('保存、重启读取、失败写入保留原状态与原文件', () => {
@@ -146,9 +145,4 @@ test('真实词典与日语形态分析：基本形、读音及三级选区', as
   const emoji = '😀 微笑んだ。';
   assert.equal(dictionary.wordAt(emoji, emoji.indexOf('微笑')).start, emoji.indexOf('微笑'));
   assert.throws(() => selectionLevel(text, -1, 2, dictionary.tokenizer));
-});
-test('拒绝错误模型，不自动下载权重', async () => {
-  const folder = scratch();
-  try { const file = path.join(folder, MODEL.filename); fs.writeFileSync(file, 'wrong'); await assert.rejects(validateModel(file), /校验不符/); }
-  finally { fs.rmSync(folder, { recursive: true, force: true }); }
 });

@@ -45,7 +45,7 @@ def download(url, part, checksum, size=None, progress=None):
         raise ValueError("Downloaded file failed its integrity check")
 
 
-def install(engine, progress):
+def install(engine, progress, *, allow_download=True):
     files = FILES[engine]
     total = sum(size for _, _, size, _ in files)
     done = 0
@@ -63,6 +63,8 @@ def install(engine, progress):
         for name, url, size, checksum in files:
             dest = Path(name)
             if not (dest.is_file() and dest.stat().st_size == size and digest(dest) == checksum):
+                if not allow_download:
+                    raise FileNotFoundError(name)
                 progress(done, total)
                 part = stage / name
                 download(url, part, checksum, size, lambda received: progress(done + received, total))

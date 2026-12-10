@@ -208,7 +208,7 @@ private func compact(_ text: String) -> String { String(text.filter { !$0.isWhit
         try require(text.substring(with: selected) == "喫茶店" && state.choose(selected.location) != nil,
                     "Markdown formatting preserves UTF-16 offsets for reading operations")
         try require(text.contains(#"let text = "**字面**""#), "Markdown preserves fenced code")
-        // Preserve PDF text extraction while replacing only the ebook implementation.
+        // Keep the searchable text and the fixed-layout source independently.
         let pdf = directory.appendingPathComponent("日本語 PDF.pdf")
         let output = NSMutableData()
         var box = CGRect(x: 0, y: 0, width: 600, height: 800)
@@ -225,6 +225,17 @@ private func compact(_ text: String) -> String { String(text.filter { !$0.isWhit
         try require(importedPDF.kind == "PDF" && importedPDF.pages.joined().contains("喫茶店"), "PDF regression")
         try require(importedPDF.title == "示例书名" && importedPDF.metadata?.author == "示例作者"
                     && importedPDF.characterCount == 16, "PDF metadata and character count")
+        state.importBook(pdf)
+        try await wait(state)
+        let pdfID = state.book.id
+        state.importBook(pdf)
+        try await wait(state)
+        try require(state.book.id == pdfID && state.library.books.filter { $0.name == pdf.lastPathComponent }.count == 1,
+                    "Reimport keeps PDF book identity")
+        try FileManager.default.removeItem(at: pdf)
+        let reopened = ReaderState(directory: directory, resources: resources)
+        guard let original = reopened.originalPDF else { throw EbookTestFailure(message: "Missing original PDF") }
+        try require(try Data(contentsOf: original) == output as Data, "PDF original survives source removal and restart")
         let payload: [String: Any] = [
             "platform": "macOS", "osVersion": ProcessInfo.processInfo.operatingSystemVersionString,
             "resourcePath": resources.path, "bundledResourceLookup": bundled, "results": results,

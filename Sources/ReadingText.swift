@@ -1,6 +1,17 @@
 import AppKit
 import SwiftUI
 
+extension NSEvent {
+    var readingPageForward: Bool? {
+        guard modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty else { return nil }
+        switch keyCode {
+        case 123: return false
+        case 124: return true
+        default: return nil
+        }
+    }
+}
+
 /// Keeps native selection, dragging, contextual menus, and copy behavior intact.
 final class ReadingTextView: NSTextView {
     static let kanaAttribute = NSAttributedString.Key("ReadingKana")
@@ -86,19 +97,13 @@ final class ReadingTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if let onPageTurn, event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty,
-           event.keyCode == 123 || event.keyCode == 124 {
-            onPageTurn(event.keyCode == 124)
+        if let onPageTurn, let forward = event.readingPageForward {
+            onPageTurn(forward)
             return
         }
         super.keyDown(with: event)
     }
 
-}
-
-final class SelectionActionsPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
 }
 
 struct ReadingPagination: Equatable {
@@ -117,14 +122,7 @@ struct ReadingText: NSViewRepresentable {
     let singleClickLookupEnabled: Bool
     let onTap: (Int) -> NSRange?
     let onSelectionChange: (NSRange?, Bool) -> Void
-    let onDictionaryLookup: (NSRange) -> Void
-    let onModelLookup: (NSRange) -> Void
-    let onTranslation: (NSRange) -> Void
-    let selectionLevel: (NSRange) -> TranslationSelection.Level?
-    let onSentenceAnalysis: (NSRange) -> Void
-    var onSpeech: (NSRange) -> Void = { _ in }
-    var onModelChat: (NSRange) -> Void = { _ in }
-    var onEditReading: ((NSRange) -> Void)?
+    let actions: ReadingSelectionActions
     var searchHighlight: NSRange?
     var pageSize: CGSize?
     var readingOffset = 0
@@ -168,17 +166,10 @@ struct ReadingText: NSViewRepresentable {
         return starts
     }
 
-    final class Coordinator: NSObject, NSTextViewDelegate {
+    @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         var onTap: (Int) -> NSRange? = { _ in nil }
         var onSelectionChange: (NSRange?, Bool) -> Void = { _, _ in }
-        var onDictionaryLookup: (NSRange) -> Void = { _ in }
-        var onModelLookup: (NSRange) -> Void = { _ in }
-        var onTranslation: (NSRange) -> Void = { _ in }
-        var selectionLevel: (NSRange) -> TranslationSelection.Level? = { _ in nil }
-        var onSentenceAnalysis: (NSRange) -> Void = { _ in }
-        var onSpeech: (NSRange) -> Void = { _ in }
-    var onModelChat: (NSRange) -> Void = { _ in }
-        var onEditReading: ((NSRange) -> Void)?
+        let toolbar = ReadingSelectionToolbar()
         var updating = false
         var revision: UUID?
         var fontSize: CGFloat = 0
@@ -196,9 +187,6 @@ struct ReadingText: NSViewRepresentable {
         var onReadingProgress: ((Int, UUID) -> Void)?
         var singleClickLookupEnabled = false
         private weak var textView: ReadingTextView?
-        private var panel: SelectionActionsPanel?
-        private var actionRange: NSRange?
-        private var pendingActions: DispatchWorkItem?
         private var mouseMonitor: Any?
         private var observers: [NSObjectProtocol] = []
 
@@ -208,7 +196,7 @@ struct ReadingText: NSViewRepresentable {
         }
 
         func selectionChanged(in view: ReadingTextView, showActions: Bool) {
-            dismissActions()
+            toolbar.dismissActions()
             let range = view.selectedRange()
             guard range.length > 0, let selected = Range(range, in: view.string) else {
                 onSelectionChange(nil, false)
@@ -238,12 +226,18 @@ struct ReadingText: NSViewRepresentable {
 
         func observeSelection(in view: ReadingTextView, scroll: NSScrollView) {
             textView = view
-            view.onSelectionBegan = { [weak self] in self?.dismissActions() }
+            view.onSelectionBegan = { [weak self] in self?.toolbar.dismissActions() }
             view.onSingleClick = { [weak self, weak view] point in
                 if let view { self?.singleClick(at: point, in: view) }
             }
             view.onSelectionEnded = { [weak self, weak view] in
-                if let view { self?.selectionChanged(in: view, showActions: true) }
+                guard let self, let view else { return }
+                self.selectionChanged(in: view, showActions: true)
+                let local = view.selectedRange()
+                let source = NSRange(location: local.location + view.sourceOffset, length: local.length)
+                if self.singleClickLookupEnabled, local.length > 0, self.toolbar.actions.selectionLevel(source) == .word {
+                    self.toolbar.actions.onDictionaryLookup(source)
+                }
             }
             view.onSelectionHover = { [weak self, weak view] point in
                 if let view { self?.restoreActions(at: point, in: view) }
@@ -251,29 +245,40 @@ struct ReadingText: NSViewRepresentable {
             mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
                 guard let self else { return event }
                 if event.type == .keyDown {
-                    if event.keyCode == 53 { self.dismissActions() }
-                } else if event.window !== self.panel {
-                    self.dismissActions()
+                    if event.keyCode == 53 { self.toolbar.dismissActions() }
+                    if let view = self.textView, let window = view.window, event.window === window,
+                       window.attachedSheet == nil, let responder = window.firstResponder,
+                       responder === window || responder === window.contentView,
+                       let turn = view.onPageTurn, let forward = event.readingPageForward {
+                        turn(forward)
+                        return nil
+                    }
+                } else if event.window !== self.toolbar.panel {
+                    self.toolbar.dismissActions()
                 }
                 return event
             }
             scroll.contentView.postsBoundsChangedNotifications = true
             observers.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification,
                 object: scroll.contentView, queue: .main) { [weak self, weak scroll] _ in
-                    self?.dismissActions()
-                    if let scroll { self?.recordScroll(in: scroll) }
+                    MainActor.assumeIsolated {
+                        self?.toolbar.dismissActions()
+                        if let scroll { self?.recordScroll(in: scroll) }
+                    }
                 })
             observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification,
                 object: nil, queue: .main) { [weak self] notification in
-                    if let window = notification.object as? NSWindow, window === self?.textView?.window {
-                        self?.dismissActions()
+                    MainActor.assumeIsolated {
+                        if let window = notification.object as? NSWindow, window === self?.textView?.window {
+                            self?.toolbar.dismissActions()
+                        }
                     }
                 })
         }
 
         func restoreActions(at point: NSPoint, in view: ReadingTextView) {
             let range = view.selectedRange()
-            guard panel == nil, pendingActions == nil, !view.trackingSelection, range.length > 0,
+            guard toolbar.isIdle, !view.trackingSelection, range.length > 0,
                   let index = character(at: point, in: view), NSLocationInRange(index, range) else { return }
             scheduleActions(range, in: view)
         }
@@ -314,152 +319,29 @@ struct ReadingText: NSViewRepresentable {
             scroll.reflectScrolledClipView(clip)
         }
 
+        func textView(_ textView: NSTextView, menu: NSMenu, for event: NSEvent, at charIndex: Int) -> NSMenu? {
+            guard let view = textView as? ReadingTextView else { return menu }
+            let range = view.selectedRange()
+            if NSLocationInRange(charIndex, range), let selected = Range(range, in: view.string) {
+                let source = NSRange(location: range.location + view.sourceOffset, length: range.length)
+                toolbar.addReadingCorrection(to: menu, range: source, surface: String(view.string[selected]))
+            }
+            return menu
+        }
+
         private func scheduleActions(_ range: NSRange, in view: ReadingTextView) {
-            let work = DispatchWorkItem { [weak self, weak view] in
-                guard let self else { return }
-                self.pendingActions = nil
+            let source = NSRange(location: range.location + view.sourceOffset, length: range.length)
+            toolbar.schedule(source, in: view) { [weak view] in
                 guard let view, view.selectedRange() == range,
-                      let window = view.window, window.isVisible,
-                      let layout = view.layoutManager, let container = view.textContainer,
-                      Range(range, in: view.string) != nil else { return }
+                      let layout = view.layoutManager, let container = view.textContainer else { return nil }
                 let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-                var rect = layout.boundingRect(forGlyphRange: glyphs, in: container)
-                rect.origin.x += view.textContainerOrigin.x
-                rect.origin.y += view.textContainerOrigin.y
-                rect = rect.intersection(view.visibleRect)
-                guard !rect.isNull, !rect.isEmpty else { return }
-                let screenRect = window.convertToScreen(view.convert(rect, to: nil))
-                let frame = window.screen?.visibleFrame ?? screenRect.insetBy(dx: -400, dy: -200)
-                var buttons = (self.selectionLevel(range)?.actions ?? []).map { self.button(for: $0) }
-                buttons.append(self.button("朗读", symbol: "speaker.wave.2", action: #selector(self.speakSelection)))
-                let surface = (view.string as NSString).substring(with: range)
-                if self.onEditReading != nil, range.length <= 80,
-                   surface.range(of: #"\p{Han}"#, options: .regularExpression) != nil,
-                   surface.range(of: #"[\s。！？、]"#, options: .regularExpression) == nil {
-                    buttons.append(self.button("校正读音", symbol: "pencil", action: #selector(self.editReading)))
-                }
-                guard !buttons.isEmpty else { return }
-                let panelWidth = max(140, CGFloat(buttons.count) * 116 + 12)
-                let panel = SelectionActionsPanel(contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 44),
-                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-                panel.becomesKeyOnlyIfNeeded = true
-                panel.isFloatingPanel = true
-                panel.hidesOnDeactivate = true
-                panel.isReleasedWhenClosed = false
-                panel.hasShadow = true
-                panel.isOpaque = false
-                panel.backgroundColor = .clear
-                panel.level = .floating
-                let background = NSVisualEffectView(frame: panel.contentView!.bounds)
-                background.material = .popover
-                background.state = .active
-                background.wantsLayer = true
-                background.layer?.cornerRadius = 10
-                background.layer?.masksToBounds = true
-                let stack = NSStackView(views: buttons)
-                stack.orientation = .horizontal
-                stack.alignment = .centerY
-                stack.spacing = 4
-                stack.translatesAutoresizingMaskIntoConstraints = false
-                background.addSubview(stack)
-                NSLayoutConstraint.activate([
-                    stack.centerXAnchor.constraint(equalTo: background.centerXAnchor),
-                    stack.centerYAnchor.constraint(equalTo: background.centerYAnchor)
-                ])
-                panel.contentView = background
-                let x = min(max(frame.minX + 8, screenRect.midX - panelWidth / 2), frame.maxX - panelWidth - 8)
-                let above = screenRect.maxY + 8
-                let y = above + 44 <= frame.maxY - 8 ? above : max(frame.minY + 8, screenRect.minY - 52)
-                panel.setFrameOrigin(NSPoint(x: x, y: y))
-                self.panel = panel
-                self.actionRange = range
-                window.addChildWindow(panel, ordered: .above)
-                panel.orderFront(nil) // Never make the toolbar key: ⌘C stays with the text view.
+                return layout.boundingRect(forGlyphRange: glyphs, in: container)
+                    .offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
             }
-            pendingActions = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
         }
 
-        private func button(_ title: String, symbol: String, action: Selector) -> NSButton {
-            let button = NSButton(title: title, target: self, action: action)
-            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            button.imagePosition = .imageLeading
-            button.font = .systemFont(ofSize: 14, weight: .semibold)
-            button.isBordered = false
-            button.contentTintColor = AppTheme.accentColor
-            button.wantsLayer = true
-            button.layer?.backgroundColor = AppTheme.selectionColor.cgColor
-            button.layer?.cornerRadius = 8
-            NSLayoutConstraint.activate([
-                button.widthAnchor.constraint(equalToConstant: 112),
-                button.heightAnchor.constraint(equalToConstant: 34)
-            ])
-            button.setAccessibilityLabel(title)
-            return button
-        }
-        func button(for action: TranslationSelection.Action) -> NSButton {
-            let selector: Selector
-            switch action {
-            case .dictionary: selector = #selector(defineSelection)
-            case .modelDefinition: selector = #selector(defineModelSelection)
-            case .translation: selector = #selector(translateSelection)
-            case .sentenceAnalysis: selector = #selector(analyzeSelection)
-            case .modelChat: selector = #selector(startModelChat)
-            }
-            return button(action.title, symbol: action.symbol, action: selector)
-        }
-
-        private func permits(_ action: TranslationSelection.Action, at range: NSRange) -> Bool {
-            selectionLevel(range)?.actions.contains(action) == true
-        }
-
-        @objc private func speakSelection() {
-            guard let range = actionRange else { return }
-            dismissActions()
-            onSpeech(range)
-        }
-        @objc private func editReading() {
-            guard let range = actionRange else { return }
-            dismissActions()
-            onEditReading?(range)
-        }
-        @objc private func defineSelection() {
-            guard let range = actionRange, permits(.dictionary, at: range) else { return }
-            dismissActions()
-            onDictionaryLookup(range)
-        }
-        @objc private func defineModelSelection() {
-            guard let range = actionRange, permits(.modelDefinition, at: range) else { return }
-            dismissActions()
-            onModelLookup(range)
-        }
-        @objc private func translateSelection() {
-            guard let range = actionRange, permits(.translation, at: range) else { return }
-            dismissActions()
-            onTranslation(range)
-        }
-        @objc private func analyzeSelection() {
-            guard let range = actionRange, permits(.sentenceAnalysis, at: range) else { return }
-            dismissActions()
-            onSentenceAnalysis(range)
-        }
-        @objc private func startModelChat() {
-            guard let range = actionRange, permits(.modelChat, at: range) else { return }
-            dismissActions()
-            onModelChat(range)
-        }
-        func dismissActions() {
-            pendingActions?.cancel()
-            pendingActions = nil
-            if let panel {
-                panel.parent?.removeChildWindow(panel)
-                panel.close()
-            }
-            panel = nil
-            actionRange = nil
-        }
         func stopObserving() {
-            dismissActions()
+            toolbar.dismissActions()
             if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
             observers.forEach { NotificationCenter.default.removeObserver($0) }
             observers = []
@@ -629,26 +511,19 @@ struct ReadingText: NSViewRepresentable {
         coordinator.onSelectionChange = { range, hasLetters in
             onSelectionChange(range.map(sourceRange), hasLetters)
         }
-        coordinator.onEditReading = onEditReading.map { edit in { edit(sourceRange($0)) } }
-        coordinator.onDictionaryLookup = { onDictionaryLookup(sourceRange($0)) }
-        coordinator.onModelLookup = { onModelLookup(sourceRange($0)) }
-        coordinator.onTranslation = { onTranslation(sourceRange($0)) }
-        coordinator.selectionLevel = { selectionLevel(sourceRange($0)) }
-        coordinator.onSentenceAnalysis = { onSentenceAnalysis(sourceRange($0)) }
-        coordinator.onModelChat = { onModelChat(sourceRange($0)) }
-        coordinator.onSpeech = { onSpeech(sourceRange($0)) }
+        coordinator.toolbar.actions = actions
         view.setAccessibilityLabel(singleClickLookupEnabled
-            ? "日语正文，单击自动查词，选词可查释义，句段可本地翻译，单句可长句分析，按 ⌘C 复制"
-            : "日语正文，选词可查释义，句段可本地翻译，单句可长句分析，按 ⌘C 复制")
+            ? "日语正文，单击自动查词，选词可查释义，句子和段落可在对话中分析，按 ⌘C 复制"
+            : "日语正文，选词可查释义，句子和段落可在对话中分析，按 ⌘C 复制")
         scroll.hasVerticalScroller = pageSize == nil
         scroll.verticalScrollElasticity = pageSize == nil ? .automatic : .none
-        view.onPageTurn = pageSize == nil ? nil : onPageTurn
+        view.onPageTurn = onPageTurn
         view.isVerticallyResizable = pageSize == nil
         if let pageSize {
             view.frame.size = pageSize
         }
         if newText || changedSlice {
-            coordinator.dismissActions()
+            coordinator.toolbar.dismissActions()
             let previousSelection = view.selectedRange()
             let selectedRange = newPage || changedSlice ? NSRange(location: 0, length: 0) : previousSelection
             storage.setAttributedString(coordinator.attributedText.attributedSubstring(from: visible))

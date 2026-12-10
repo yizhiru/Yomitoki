@@ -3,11 +3,31 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self' blob: data:; connect-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>读解</title>
+  <link rel="stylesheet" href="../../node_modules/pdfjs-dist/web/pdf_viewer.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <svg width="0" height="0" aria-hidden="true" class="speech-symbols" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="icon-bookmark" viewBox="0 0 24 24"><path d="M6 4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v17l-6-4-6 4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="icon-saved" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="icon-dictionary" viewBox="0 0 24 24">
+      <path d="M12 5.5C9 3.6 5.5 3.6 2.5 4.5v14c3-.9 6.5-.9 9.5 1 3-1.9 6.5-1.9 9.5-1v-14c-3-.9-6.5-.9-9.5 1zm0 0v14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="icon-chat" viewBox="0 0 24 24">
+      <path d="M5 4.5h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8l-5.5 4v-4H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="icon-speaker" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 9h4l5-4v14l-5-4H3z"/>
+        <path d="M16 8.5a5 5 0 0 1 0 7M19 5.5a9 9 0 0 1 0 13"/>
+      </g>
+    </symbol>
+    <symbol id="icon-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+  </svg>
+  <template id="button-icon"><svg width="18" height="18" aria-hidden="true" focusable="false"><use/></svg></template>
   <div id="workspace">
     <aside id="sidebar">
       <div class="brand"><span class="brand-mark" aria-hidden="true">▤</span><strong>读解</strong></div>
@@ -25,9 +45,9 @@
         <div class="book-heading"><h1 id="book-title">正在准备词典…</h1><span id="book-location" class="muted"></span></div>
         <div class="header-actions" role="group" aria-label="阅读操作">
           <div class="page-controls" role="group" aria-label="翻页">
-            <button id="previous" aria-label="上一页或节" title="上一页或节">←</button>
+            <button id="previous" aria-label="上一页或节" aria-keyshortcuts="ArrowLeft" title="上一页或节（←）">←</button>
             <input id="page-number" type="number" min="1" aria-label="跳转到页或节">
-            <button id="next" aria-label="下一页或节" title="下一页或节">→</button>
+            <button id="next" aria-label="下一页或节" aria-keyshortcuts="ArrowRight" title="下一页或节（→）">→</button>
           </div>
           <button id="toggle-detail" type="button" aria-controls="detail" aria-label="展开右栏" hidden>右栏</button>
           <div class="reading-tools">
@@ -35,6 +55,7 @@
             <button id="reading-more" type="button" popovertarget="reading-more-actions">更多</button>
           </div>
           <div id="reading-more-actions" popover aria-label="更多阅读操作">
+            <button id="pdf-mode" hidden>文本精读</button>
             <button id="book-info">文档信息</button>
             <button id="write-note" title="写笔记，可附上所选原文">写笔记</button>
             <button id="highlight-epub" type="button" hidden disabled>高亮所选文字</button>
@@ -52,6 +73,7 @@
         <button type="button" id="close-reading-search" aria-label="关闭搜索">×</button>
       </form>
       <div id="reading-scroll"><article id="reader" lang="ja" tabindex="0"></article></div>
+      <div id="pdf-area" hidden><div id="pdf-scroll" tabindex="0" aria-label="PDF 原页"><div class="pdfViewer"></div></div></div>
       <p id="reading-empty" class="muted" hidden>书架为空。可以从左侧导入文件。</p>
       <section id="notebook" hidden><div class="notebook-tools"><input id="word-search" type="search" placeholder="搜索单词、释义或原句" aria-label="搜索生词"><button id="export-button" class="primary">导出…</button></div><div id="words"></div></section>
       <section id="notes" hidden>
@@ -68,16 +90,20 @@
       </section>
     </main>
     <div class="splitter" id="detail-split" role="separator" aria-label="调整释义宽度" aria-orientation="vertical" tabindex="0"></div>
-    <aside id="detail"><div id="detail-body"><p class="empty">选中文字，开始读解。<br><small>单词查释义，句子做分析，段落可翻译。</small></p></div></aside>
+    <aside id="detail"><div id="detail-body"><p class="empty">选中文字，开始读解。<br><small>单词查释义，句子做分析，选段可追问。</small></p></div></aside>
   </div>
   <div id="selection-toolbar" role="toolbar" aria-label="选文操作" hidden></div>
+  <div id="reading-context-menu" popover aria-label="选文右键操作">
+    <button id="reading-context-edit" type="button">校正读音</button>
+    <button id="reading-context-copy" type="button">复制</button>
+  </div>
   <div id="book-context-menu" popover>
     <button id="book-context-info" type="button">文档信息</button>
     <button id="book-context-remove" type="button">移出书架</button>
   </div>
   <div id="speech-status" role="status" aria-live="polite" hidden>
     <span id="speech-message"></span><small id="speech-credit"></small>
-    <button id="speech-stop" type="button">停止朗读</button>
+    <button id="speech-stop" class="speech-button" type="button" aria-label="停止朗读"></button>
   </div>
   <div id="status" role="status" aria-live="polite"></div>
   <dialog id="settings-dialog">
@@ -89,7 +115,7 @@
           <option value="8">春日部つむぎ</option><option value="10">雨晴はう</option>
         </select></label>
         <p>首次朗读下载模型和词典（约 83 MB），之后可离线使用。</p>
-        <button id="speech-preview" type="button">下载并试听</button>
+        <button id="speech-preview" class="speech-button" type="button" aria-label="下载并试听"></button>
         <p id="speech-settings-message" role="status" aria-live="polite"></p>
         <small id="speech-settings-credit">VOICEVOX:四国めたん</small>
       </section>
@@ -108,7 +134,7 @@
         </fieldset>
         <small class="muted">Shikken N5–N1 和生词本中的词为必背词，其余词汇随文理解即可。重合时优先显示生词样式。</small>
         <label class="toggle"><input id="reading-kana" type="checkbox">显示汉字假名</label>
-        <label class="toggle"><input id="single-click" type="checkbox">单击自动查词</label><small class="muted">关闭后，选中文字并点击释义按钮才查询。使用 Ctrl+C 复制。</small>
+        <label class="toggle"><input id="single-click" type="checkbox">单击自动查词</label><small class="muted">开启后，单击、双击或拖选单词都会打开词典释义。使用 Ctrl+C 复制。</small>
         <label>正文字号 <output id="font-value"></output><input id="font-size" type="range" min="16" max="40"></label>
         <label>释义字号 <output id="definition-value"></output><input id="definition-size" type="range" min="14" max="30"></label>
       </section>
@@ -123,18 +149,8 @@
         <label>模型名称<input id="model-name" placeholder="deepseek-flash"></label>
         <label>API key<input id="api-key" type="password" autocomplete="off" placeholder="输入新 key；留空保留已有配置"></label>
         <small id="key-status" class="muted"></small><label class="toggle"><input id="clear-key" type="checkbox">删除已保存的 API key</label>
-        <small class="muted">释义、分析和对话共用此配置，仅主动查询或发送问题时请求。API key 使用系统加密保存。HTTP 接口会明文传输凭据和选文。</small>
+        <small class="muted">长句分析和对话共用此配置，仅主动查询或发送问题时请求。API key 使用系统加密保存。HTTP 接口会明文传输凭据和选文。</small>
         <button id="save-model" class="primary">保存模型设置</button>
-      </section>
-      <section><h3>本地翻译</h3><p>Hy-MT2-1.8B · Q4_K_M</p><small class="muted">已内置 GPU 与 CPU 引擎。模型约 1.13 GB，由你选择下载；翻译不发送原文到云端。</small>
-        <label>翻译加速<select id="translation-acceleration"><option value="auto">自动（优先 GPU，失败回退 CPU）</option><option value="gpu">GPU（Vulkan）</option><option value="cpu">仅 CPU</option></select></label>
-        <div class="button-row"><button id="detect-gpu">检测显卡</button></div><small id="gpu-detection" class="muted">兼容显卡与驱动可使用 GPU；实际执行后显示使用情况。</small>
-        <small id="translation-runtime" class="muted"></small>
-        <label>模型下载源<select id="mirror"><option value="hf">HF 镜像</option><option value="modelscope">ModelScope</option></select></label>
-        <div class="button-row"><button id="download-model">下载 Q4 模型</button><button id="select-model">选择已有模型…</button></div>
-        <p id="model-path" class="muted path-text">尚未选择模型</p>
-        <progress id="download-progress" max="1" value="0" hidden></progress><small id="download-status" class="muted"></small>
-        <div class="button-row"><button id="cancel-download" hidden>取消下载</button><button id="release-model">释放模型内存</button></div>
       </section>
     </div>
   </dialog>

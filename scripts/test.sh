@@ -23,23 +23,18 @@ swiftc -module-cache-path "$PWD/.build/swift-cache" \
 .build/cache-tests
 swiftc -module-cache-path "$PWD/.build/swift-cache" \
     -target "$(uname -m)-apple-macosx14.0" \
-    Sources/Core.swift Sources/EbookImport.swift Sources/PartsOfSpeech.swift Sources/ModelDefinitions.swift Sources/DefinitionCache.swift Sources/TranslationSelection.swift Sources/TranslationMirrors.swift Sources/LocalTranslation.swift Sources/ModelChat.swift Sources/SentenceAnalysis.swift Sources/ImportedDictionaries.swift Sources/ReaderState.swift Tests/ReaderStateTests.swift \
+    Sources/Core.swift Sources/EbookImport.swift Sources/PartsOfSpeech.swift Sources/ModelDefinitions.swift Sources/DefinitionCache.swift Sources/ReadingSelection.swift Sources/ModelChat.swift Sources/SentenceAnalysis.swift Sources/ImportedDictionaries.swift Sources/ReaderState.swift Tests/ReaderStateTests.swift \
     -lsqlite3 -framework Security -o .build/reader-tests
 python3 scripts/bundle_ebooks.py .build/reader-test-resources.app
 .build/reader-tests "$PWD/.build/reader-test-resources.app/Contents/Resources/Ebook"
 swiftc -module-cache-path "$PWD/.build/swift-cache" \
     -target "$(uname -m)-apple-macosx14.0" \
-    Sources/TranslationSelection.swift Sources/Theme.swift Sources/ReadingText.swift Sources/Core.swift Sources/EbookImport.swift Sources/PartsOfSpeech.swift Tests/ReadingInteractionTests.swift -lsqlite3 -o .build/interaction-tests
+    Sources/ReadingSelection.swift Sources/Theme.swift Sources/ReadingSelectionToolbar.swift Sources/ReadingText.swift Sources/OriginalPDFView.swift Sources/Core.swift Sources/EbookImport.swift Sources/PartsOfSpeech.swift Tests/ReadingInteractionTests.swift -lsqlite3 -o .build/interaction-tests
 .build/interaction-tests
 swiftc -module-cache-path "$PWD/.build/swift-cache" \
     -target "$(uname -m)-apple-macosx14.0" \
     Sources/Theme.swift Sources/PersistedSplitView.swift Tests/SplitWidthTests.swift -o .build/split-tests
 .build/split-tests
-swiftc -module-cache-path "$PWD/.build/swift-cache" \
-    -target "$(uname -m)-apple-macosx14.0" \
-    Sources/Core.swift Sources/EbookImport.swift Sources/PartsOfSpeech.swift Sources/ModelDefinitions.swift Sources/TranslationMirrors.swift Sources/LocalTranslation.swift Tests/LocalTranslationTests.swift \
-    -lsqlite3 -framework Security -o .build/translation-tests
-.build/translation-tests
 swiftc -module-cache-path "$PWD/.build/swift-cache" \
     -target "$(uname -m)-apple-macosx14.0" \
     Sources/MOJiSearch.swift Tests/MOJiSearchTests.swift -o .build/moji-tests
@@ -49,11 +44,6 @@ swiftc -module-cache-path "$PWD/.build/swift-cache" \
     Sources/Core.swift Sources/EbookImport.swift Sources/PartsOfSpeech.swift Sources/ModelDefinitions.swift Sources/ModelChat.swift Sources/SentenceAnalysis.swift Tests/SentenceAnalysisTests.swift \
     -lsqlite3 -framework Security -o .build/analysis-tests
 .build/analysis-tests
-swiftc -module-cache-path "$PWD/.build/swift-cache" \
-    -target "$(uname -m)-apple-macosx14.0" \
-    Sources/Core.swift Sources/EbookImport.swift Sources/PartsOfSpeech.swift Sources/ModelDefinitions.swift Sources/TranslationMirrors.swift Sources/LocalTranslation.swift Tests/TranslationMirrorTests.swift \
-    -lsqlite3 -framework Security -o .build/mirror-tests
-.build/mirror-tests
 swiftc -module-cache-path "$PWD/.build/swift-cache" \
     -target "$(uname -m)-apple-macosx14.0" \
     Sources/Core.swift Sources/EbookImport.swift Sources/PartsOfSpeech.swift Sources/ModelDefinitions.swift Sources/ModelChat.swift Tests/ModelChatTests.swift \

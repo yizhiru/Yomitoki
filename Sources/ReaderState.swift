@@ -58,25 +58,16 @@ private actor SudachiReader {
     @Published var lookup: Lookup?
     @Published var textSelection: NSRange?
     var noteSelection: NSRange?
-    @Published private(set) var querying = false
-    @Published private(set) var lookupFailure: String?
-    @Published private(set) var reusedDefinition = false
-    @Published private(set) var cacheWarning: String?
     enum Destination { case reading, vocabulary, notes, history }
     @Published var destination = Destination.reading {
         didSet {
             guard destination != .reading else { return }
             flushReadingProgress()
             cancelImport()
-            translation.clear()
             sentenceAnalysis.clear()
             modelChat.dismiss()
             textSelection = nil
             noteSelection = nil
-            if querying {
-                cancelLookup()
-                lookup = nil
-            }
         }
     }
     var inNotebook: Bool {
@@ -92,6 +83,7 @@ private actor SudachiReader {
     @Published var fontSize: CGFloat = 26
     @Published var failure: String?
     @Published private(set) var revision = UUID()
+    @Published var textPDFBook: UUID?
     @Published private(set) var readingOffset = 0
     private var pendingReadingOffset: Int?
     private var readingProgressTask: Task<Void, Never>?
@@ -106,24 +98,20 @@ private actor SudachiReader {
     @Published private(set) var readingGeneration = 0
     let dictionary: Lexicon
     let preferences: DefinitionPreferences
-    let translation: LocalTranslation
     let sentenceAnalysis: SentenceAnalysisState
     let modelChat: ModelChatState
     let path: URL
-    private let definitionResolver: DefinitionResolver
-    private let fetchModel: (SentenceContext, DefinitionSettings) async throws -> Definition
+    private var pdfDirectory: URL { path.deletingLastPathComponent().appendingPathComponent("pdf", isDirectory: true) }
+    var originalPDF: URL? {
+        guard book.kind == "PDF", let digest = book.pdfAsset, digest.count == 64,
+              digest.allSatisfy(\.isHexDigit) else { return nil }
+        return pdfDirectory.appendingPathComponent(digest + ".pdf")
+    }
     private var canSave = true
-    private var lookupTask: Task<Void, Never>?
-    private var lookupRequest = UUID()
     private(set) var tokens: [NSRange] = []
 
     init(directory customDirectory: URL? = nil, resources: URL? = nil,
-         fetchAnalysis: ((String, DefinitionSettings) async throws -> SentenceAnalysis)? = nil,
-         fetchModel: @escaping (SentenceContext, DefinitionSettings) async throws -> Definition = { context, settings in
-             let key = try APIKeyStore.read(settings.provider)
-             return try await ModelLexicon().definition(context: context, settings: settings, apiKey: key)
-         }) {
-        self.fetchModel = fetchModel
+         fetchAnalysis: ((String, DefinitionSettings) async throws -> SentenceAnalysis)? = nil) {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         // Keep the previous data directory and environment override compatible after renaming.
         let environment = ProcessInfo.processInfo.environment
@@ -132,7 +120,6 @@ private actor SudachiReader {
             .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? appSupport.appendingPathComponent("Bunmyaku")
         path = directory.appendingPathComponent("library.json")
         dictionaryFiles = ImportedDictionaryFiles(directory: directory.appendingPathComponent("dictionaries", isDirectory: true))
-        translation = LocalTranslation(directory: directory)
         modelChat = ModelChatState(directory: directory)
         sentenceAnalysis = fetchAnalysis.map { SentenceAnalysisState(directory: directory, fetch: $0) }
             ?? SentenceAnalysisState(directory: directory)
@@ -154,7 +141,6 @@ private actor SudachiReader {
         }
         sudachi = SudachiReader(resources: resources ?? Bundle.main.resourceURL!)
         dictionary = Lexicon(resources: resources ?? Bundle.main.resourceURL!)
-        definitionResolver = DefinitionResolver(path: directory.appendingPathComponent("definitions.json"), dictionary: dictionary)
         let normalized = dictionary.normalizedWords(library.words)
         if normalized != library.words {
             do {
@@ -343,6 +329,7 @@ private actor SudachiReader {
         if sectionChanged || (candidate.books[index].readingOffset ?? 0) != (library.books[index].readingOffset ?? 0) {
             guard persist(candidate) else { return }
         }
+        if page != nil, offset > 0, book.kind == "PDF" { textPDFBook = id }
         if sectionChanged {
             refreshTokens()
         } else {
@@ -354,9 +341,7 @@ private actor SudachiReader {
     }
 
     private func clearReadingActions() {
-        cancelLookup()
         modelChat.dismiss()
-        translation.clear()
         sentenceAnalysis.clear()
         textSelection = nil
         noteSelection = nil
@@ -476,35 +461,22 @@ private actor SudachiReader {
         guard let selection = textSelection, selectionLevel(selection) == .word else { return }
         showDictionary(dictionary.lookup(book: book, page: book.page, selection: selection))
     }
-    var canDefineModelSelection: Bool { destination == .reading && selectedContentLevel == .word }
-
-    func defineSelectedWordWithModel() {
-        guard canDefineModelSelection, let textSelection else { return }
-        defineModelSelection(textSelection)
-    }
-
-    func defineModelSelection(_ range: NSRange) {
-        guard selectionLevel(range) == .word else { return }
-        textSelection = range
-        showDictionary(dictionary.lookup(book: book, page: book.page, selection: range))
-        requestModelLookup(lookup)
-    }
-    func translateSelection(_ range: NSRange) {
-        guard canTranslate(range) else { return }
-        guard let text = TranslationModel.selectedText(range, in: book.pages[book.page]) else { return }
-        textSelection = range
-        cancelLookup()
-        modelChat.dismiss()
-        sentenceAnalysis.clear()
-        translation.translate(text)
-    }
-    func analyzeSelection(_ range: NSRange) {
-        guard selectionLevel(range) == .sentence, let text = TranslationModel.selectedText(range, in: book.pages[book.page]) else { return }
-        textSelection = range
-        cancelLookup()
-        modelChat.dismiss()
-        translation.clear()
-        sentenceAnalysis.analyze(text, settings: preferences.settings, location: (book.id, book.page, range.location))
+    func analysisAction(for context: ModelChatContext) -> (() -> Void)? {
+        guard let source = library.books.first(where: { $0.id == context.bookID }),
+              source.pages.indices.contains(context.page) else { return nil }
+        let page = source.pages[context.page]
+        let range = NSRange(location: context.offset, length: context.selectedText.utf16.count)
+        guard ReadingSelection.selectedText(range, in: page) == context.selectedText,
+              let level = ReadingSelection.level(of: range, in: page), level != .word else { return nil }
+        return {
+            if self.book.id != context.bookID || self.book.page != context.page {
+                guard self.openHistorySource(bookID: context.bookID, page: context.page, offset: range.location) else { return }
+            }
+            self.textSelection = range
+            self.modelChat.dismiss()
+            self.sentenceAnalysis.analyze(context.selectedText, settings: self.preferences.settings,
+                                          location: (context.bookID, context.page, range.location))
+        }
     }
     func openHistorySource(bookID: UUID, page: Int, offset: Int) -> Bool {
         guard let source = library.books.first(where: { $0.id == bookID }), source.pages.indices.contains(page) else {
@@ -527,9 +499,7 @@ private actor SudachiReader {
             try modelChat.open(ModelChatContext(bookID: book.id, filename: book.name, kind: book.kind, page: book.page,
                 offset: range.location, selectedText: text, before: String(context.before.suffix(1600)), after: String(context.after.prefix(1600))))
             textSelection = range
-            cancelLookup()
             if !preservingResult {
-                translation.clear()
                 sentenceAnalysis.clear()
             }
         } catch { failure = error.localizedDescription }
@@ -537,30 +507,19 @@ private actor SudachiReader {
     func openChat() {
         if let range = textSelection { chatSelection(range) }
         else if !modelChat.conversations.isEmpty {
-            cancelLookup()
-            translation.clear()
             sentenceAnalysis.clear()
             modelChat.resume()
         }
     }
-    var canTranslateSelection: Bool {
-        textSelection.map(canTranslate) ?? false
-    }
-    var selectedContentLevel: TranslationSelection.Level? {
+    var selectedContentLevel: ReadingSelection.Level? {
         textSelection.flatMap(selectionLevel)
     }
-    var canAnalyzeSelection: Bool { selectedContentLevel == .sentence }
-    func selectionLevel(_ range: NSRange) -> TranslationSelection.Level? {
-        TranslationSelection.level(of: range, in: book.pages[book.page])
-    }
-    func canTranslate(_ range: NSRange) -> Bool {
-        selectionLevel(range)?.actions.contains(.translation) == true
+    func selectionLevel(_ range: NSRange) -> ReadingSelection.Level? {
+        ReadingSelection.level(of: range, in: book.pages[book.page])
     }
     private func showDictionary(_ selected: Lookup?) {
         modelChat.dismiss()
         sentenceAnalysis.clear()
-        translation.clear()
-        cancelLookup()
         guard let selected, let importedDictionary else {
             lookup = selected
             return
@@ -574,67 +533,10 @@ private actor SudachiReader {
         occurrence.definition = definition
         lookup = Lookup(definition: definition, occurrence: occurrence)
     }
-    func retryLookup() {
-        requestModelLookup(lookup)
-    }
-    func regenerateLookup() {
-        requestModelLookup(lookup, refresh: true)
-    }
-    func stopLookup() {
-        cancelLookup()
-    }
-    private func requestModelLookup(_ selected: Lookup?, refresh: Bool = false) {
-        modelChat.dismiss()
-        sentenceAnalysis.clear()
-        translation.clear()
-        cancelLookup()
-        guard let selected else {
-            lookup = nil
-            return
-        }
-        var settings = preferences.settings
-        settings.source = .model
-        // Keep the offline definition visible while a user-requested model lookup runs.
-        lookup = selected
-        querying = true
-        let request = lookupRequest
-        lookupTask = Task {
-            do {
-                let resolution = try await definitionResolver.resolve(selected, settings: settings,
-                    savedWords: library.words, refresh: refresh, requireExactContext: true) {
-                    try await fetchModel(selected.occurrence.context, settings)
-                }
-                guard !Task.isCancelled, request == lookupRequest else { return }
-                var occurrence = selected.occurrence
-                var definition = dictionary.addingDictionaryEnglish(to: resolution.definition)
-                definition.dictionaryName = selected.definition.dictionaryName
-                definition.dictionaryText = selected.definition.dictionaryText
-                occurrence.definition = definition
-                lookup = Lookup(definition: definition, occurrence: occurrence)
-                reusedDefinition = resolution.reused
-                cacheWarning = resolution.warning
-            } catch {
-                guard !Task.isCancelled, request == lookupRequest else { return }
-                lookupFailure = error.localizedDescription
-            }
-            querying = false
-            lookupTask = nil
-        }
-    }
-    private func cancelLookup() {
-        lookupTask?.cancel()
-        lookupTask = nil
-        lookupRequest = UUID()
-        querying = false
-        lookupFailure = nil
-        reusedDefinition = false
-        cacheWarning = nil
-    }
     func saveSettings(_ settings: DefinitionSettings, apiKey: String) throws {
         try preferences.save(settings, apiKey: apiKey)
         sentenceAnalysis.clear()
         let selection = lookup?.range
-        cancelLookup()
         if destination == .reading, let selection {
             showDictionary(dictionary.lookup(book: book, page: book.page, selection: selection))
         }
@@ -656,7 +558,7 @@ private actor SudachiReader {
         library.words.first(where: { $0.id == lookup.key })?.examples.contains(where: { $0.samePlace(as: lookup.occurrence) }) ?? false
     }
     func save(_ lookup: Lookup) {
-        guard !querying, !contains(lookup) else { return }
+        guard !contains(lookup) else { return }
         var candidate = library
         if let index = candidate.words.firstIndex(where: { $0.id == lookup.key }) {
             if let example = candidate.words[index].examples.firstIndex(where: { $0.samePlace(as: lookup.occurrence) }) {
@@ -761,7 +663,7 @@ private actor SudachiReader {
         importedDictionary = index
         dictionaryCatalog = catalog
         selectedDictionary = index?.info.id
-        if destination == .reading, let lookup, lookup.definition.source == nil, !querying {
+        if destination == .reading, let lookup, lookup.definition.source == nil {
             showDictionary(dictionary.lookup(book: book, page: book.page, selection: lookup.range))
         }
     }
@@ -783,7 +685,7 @@ private actor SudachiReader {
         importTask = Task {
             defer { importing = false; importTask = nil }
             do {
-                var new = try await BookImport.read(url, ebookResources: ebookResources)
+                var new = try await BookImport.read(url, ebookResources: ebookResources, pdfDirectory: pdfDirectory)
                 let marks = new.epubMarks ?? []
                 new.epubMarks = nil
                 try Task.checkCancellation()
@@ -796,6 +698,7 @@ private actor SudachiReader {
                     if let notes = new.sourceReadings { candidate.books[index].sourceReadings = notes }
                     if let markdown = new.markdown { candidate.books[index].markdown = markdown }
                     if let source = new.epubSourcePath { candidate.books[index].epubSourcePath = source }
+                    if let asset = new.pdfAsset { candidate.books[index].pdfAsset = asset }
                     let metadata = candidate.books[index].metadata ?? BookMetadata()
                     candidate.books[index].metadata = metadata.fillingMissing(from: new.metadata)
                     candidate.current = candidate.books[index].id
@@ -820,10 +723,9 @@ private actor SudachiReader {
                     candidate.books[index].importedEpubIDs = known.sorted()
                 }
                 if persist(candidate) {
+                    textPDFBook = nil
                     modelChat.dismiss()
                     sentenceAnalysis.clear()
-                    translation.clear()
-                    cancelLookup()
                     lookup = nil
                     inNotebook = false
                     refreshTokens()

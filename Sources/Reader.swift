@@ -10,7 +10,7 @@ private let accent = AppTheme.accent
 private let tintWash = AppTheme.selection
 private let rule = AppTheme.separator
 // Select the property wrapper for command-line toolchains without SwiftUIMacros.
-private typealias ViewState<Value> = SwiftUI.State<Value>
+typealias ViewState<Value> = SwiftUI.State<Value>
 
 private struct ReadingSearchMatch {
     let page: Int
@@ -41,7 +41,6 @@ private struct SidebarButtonStyle: ButtonStyle {
 struct ReaderView: View {
     private enum HistorySection: String, CaseIterable { case analyses = "长句分析", chats = "大模型对话" }
     @ObservedObject var state: ReaderState
-    @ObservedObject var translation: LocalTranslation
     @ObservedObject var sentenceAnalysis: SentenceAnalysisState
     @ObservedObject var modelChat: ModelChatState
     private struct ReadingDraft: Identifiable {
@@ -81,7 +80,8 @@ struct ReaderView: View {
 
     private var activeJLPTLevels: JLPTLevels { highlightJLPTWords ? jlptHighlightLevels : [] }
     private var needsJLPT: Bool { !activeJLPTLevels.isEmpty }
-    private var needsAutomaticReadings: Bool { showReadingKana || needsJLPT }
+    private var pdfURL: URL? { state.textPDFBook == state.book.id ? nil : state.originalPDF }
+    private var needsAutomaticReadings: Bool { pdfURL == nil && (showReadingKana || needsJLPT) }
 
     var body: some View {
         GeometryReader { geometry in
@@ -98,9 +98,6 @@ struct ReaderView: View {
             if lookup != nil && inspectorOverride == false { inspectorOverride = nil }
         }
         .onReceive(sentenceAnalysis.$source) { source in
-            if source != nil && inspectorOverride == false { inspectorOverride = nil }
-        }
-        .onReceive(translation.$source) { source in
             if source != nil && inspectorOverride == false { inspectorOverride = nil }
         }
         .onReceive(modelChat.$isPresented) { presented in
@@ -171,7 +168,7 @@ struct ReaderView: View {
 
     private func workspace(compact: Bool) -> some View {
         let hasResult = state.lookup != nil || sentenceAnalysis.source != nil
-            || translation.source != nil || modelChat.isPresented
+            || modelChat.isPresented
         let inspectorVisible = inspectorOverride ?? (!compact || hasResult)
         return PersistedHSplitView(identifier: "sidebar", minimumWidth: 198, idealWidth: 220,
                            maximumWidth: 340, otherMinimumWidth: 660) {
@@ -313,6 +310,35 @@ struct ReaderView: View {
         }
     }
 
+    private func lookupAt(_ offset: Int) -> NSRange? {
+        let range = state.choose(offset)
+        if range != nil && inspectorOverride == false { inspectorOverride = nil }
+        return range
+    }
+
+    private var selectionActions: ReadingSelectionActions {
+        ReadingSelectionActions(
+            onDictionaryLookup: { range in
+                state.textSelection = range
+                state.defineSelection()
+                if state.lookup != nil && inspectorOverride == false { inspectorOverride = nil }
+            },
+            selectionLevel: state.selectionLevel,
+            onSpeech: { range in
+                let text = state.book.pages[state.book.page]
+                if let selected = Range(range, in: text) { LocalSpeech.shared.speak(String(text[selected])) }
+            }, onModelChat: { state.chatSelection($0) },
+            onEditReading: { range in
+                let book = state.book
+                let surface = (book.pages[book.page] as NSString).substring(with: range)
+                kanaDraft = state.readingAnnotations(showSaved: false, showKana: true)
+                    .first { $0.range == range && !$0.kana.isEmpty }?.kana ?? ""
+                useBookReading = false
+                readingDraft = ReadingDraft(bookID: book.id, page: book.page, start: range.location, surface: surface)
+            }
+        )
+    }
+
     private func readingText(size: CGSize? = nil, horizontalInset: CGFloat = 4) -> ReadingText {
         let match = readingMatchIndex.map { readingMatches[$0] }
         let searchHighlight = showingReadingSearch && match?.page == state.book.page ? match?.range : nil
@@ -320,25 +346,11 @@ struct ReaderView: View {
         return ReadingText(bodyText: state.book.pages[state.book.page],
                     revision: state.revision, selection: state.textSelection == nil ? state.lookup?.range : nil,
                     fontSize: state.fontSize, singleClickLookupEnabled: singleClickLookupEnabled,
-                    onTap: state.choose, onSelectionChange: { range, hasLetters in
+                    onTap: lookupAt, onSelectionChange: { range, hasLetters in
                         state.noteSelection = range
                         state.textSelection = hasLetters ? range : nil
                     },
-                    onDictionaryLookup: { range in state.textSelection = range; state.defineSelection() },
-                    onModelLookup: state.defineModelSelection, onTranslation: state.translateSelection,
-                    selectionLevel: state.selectionLevel,
-                    onSentenceAnalysis: state.analyzeSelection, onSpeech: { range in
-                        let text = state.book.pages[state.book.page]
-                        if let selected = Range(range, in: text) { LocalSpeech.shared.speak(String(text[selected])) }
-                    }, onModelChat: { state.chatSelection($0) },
-                    onEditReading: { range in
-                        let book = state.book
-                        let surface = (book.pages[book.page] as NSString).substring(with: range)
-                        kanaDraft = state.readingAnnotations(showSaved: false, showKana: true)
-                            .first { $0.range == range && !$0.kana.isEmpty }?.kana ?? ""
-                        useBookReading = false
-                        readingDraft = ReadingDraft(bookID: book.id, page: book.page, start: range.location, surface: surface)
-                    },
+                    actions: selectionActions,
                     searchHighlight: searchHighlight, pageSize: size,
                     readingOffset: state.readingOffset, onPagination: { value in
                         if value.revision == state.revision { pagination = value }
@@ -374,6 +386,7 @@ struct ReaderView: View {
     private func showReadingMatch(_ index: Int) {
         guard readingMatches.indices.contains(index) else { return }
         let match = readingMatches[index]
+        if state.book.kind == "PDF" { state.textPDFBook = state.book.id }
         state.turnReadingPage(section: match.page, offset: match.range.location)
         if state.book.page == match.page { readingMatchIndex = index }
     }
@@ -431,20 +444,8 @@ struct ReaderView: View {
                 }.labelStyle(.iconOnly).keyboardShortcut("f").help("搜索当前书籍")
                 if state.textSelection == nil || state.selectedContentLevel == .word {
                     Button(action: state.defineSelection) {
-                        readerControl("词典释义", icon: "text.magnifyingglass", compact: compactControls)
+                        Label("词典释义", systemImage: "book").labelStyle(.iconOnly)
                     }.tint(accent).disabled(state.textSelection == nil).help("查询选中文字的离线词典释义")
-                }
-                if state.canTranslateSelection {
-                    Button {
-                        if let range = state.textSelection { state.translateSelection(range) }
-                    } label: { readerControl("本地翻译", icon: "character.bubble", compact: compactControls) }
-                        .tint(accent).help("在本机翻译选中的句子或段落")
-                }
-                if state.canAnalyzeSelection {
-                    Button {
-                        if let range = state.textSelection { state.analyzeSelection(range) }
-                    } label: { readerControl("长句分析", icon: "text.alignleft", compact: compactControls) }
-                        .tint(accent).help("使用已配置的大模型分析句子结构与修饰层级")
                 }
                 Button(action: state.openChat) {
                     Label("大模型对话", systemImage: "bubble.left.and.bubble.right")
@@ -470,12 +471,14 @@ struct ReaderView: View {
                     }.labelStyle(.iconOnly).buttonStyle(AppActionButtonStyle(prominent: true))
                         .help("写笔记，可附上所选原文")
                 }
-                Menu {
-                    Button("小") { state.fontSize = 22 }
-                    Button("中") { state.fontSize = 26 }
-                    Button("大") { state.fontSize = 30 }
-                } label: { Image(systemName: "textformat.size").accessibilityLabel("字号") }
-                    .menuStyle(.borderlessButton).fixedSize().help("调整字号")
+                if pdfURL == nil {
+                    Menu {
+                        Button("小") { state.fontSize = 22 }
+                        Button("中") { state.fontSize = 26 }
+                        Button("大") { state.fontSize = 30 }
+                    } label: { Image(systemName: "textformat.size").accessibilityLabel("字号") }
+                        .menuStyle(.borderlessButton).fixedSize().help("调整字号")
+                }
                 Button(action: toggleInspector) {
                     Label(inspectorLabel, systemImage: "sidebar.right")
                 }.labelStyle(.iconOnly).help(inspectorLabel)
@@ -486,27 +489,42 @@ struct ReaderView: View {
                 readingSearchBar
                 Divider().overlay(rule)
             }
-            VStack(alignment: .leading, spacing: 0) {
-                if !paginated && state.book.markdown == nil {
-                    Text(state.book.title)
-                        .font(.system(size: 26, weight: .medium)).lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true).padding(.bottom, 9)
-                        .frame(maxWidth: AppTheme.readingMeasure, alignment: .leading)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, compactControls ? 20 : 30)
-                }
-                if paginated {
-                    GeometryReader { geometry in readingText(size: geometry.size) }
-                        .frame(maxWidth: AppTheme.readingMeasure)
-                        .padding(.horizontal, compactControls ? 20 : 30)
-                        .frame(maxWidth: .infinity)
-                } else {
-                    GeometryReader { geometry in
-                        let inset = max(compactControls ? 20 : 30, (geometry.size.width - AppTheme.readingMeasure) / 2)
-                        readingText(horizontalInset: inset)
+            if let pdfURL {
+                let book = state.book
+                OriginalPDFView(url: pdfURL, page: book.page, pages: book.pages, actions: selectionActions,
+                                singleClickLookupEnabled: singleClickLookupEnabled, onTap: lookupAt, onPage: { page in
+                    if state.activeBook?.id == book.id, state.book.page != page { state.showPage(page) }
+                }, onSelection: { range in
+                    state.noteSelection = range
+                    state.textSelection = range
+                }, onFailure: {
+                    guard state.activeBook?.id == book.id else { return }
+                    state.textPDFBook = book.id
+                    state.failure = "无法读取 PDF 原页，请重新导入原文件。"
+                })
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !paginated && state.book.markdown == nil {
+                        Text(state.book.title)
+                            .font(.system(size: 26, weight: .medium)).lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true).padding(.bottom, 9)
+                            .frame(maxWidth: AppTheme.readingMeasure, alignment: .leading)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, compactControls ? 20 : 30)
                     }
-                }
-            }.padding(.top, AppTheme.readingTopInset).frame(maxWidth: .infinity)
+                    if paginated {
+                        GeometryReader { geometry in readingText(size: geometry.size) }
+                            .frame(maxWidth: AppTheme.readingMeasure)
+                            .padding(.horizontal, compactControls ? 20 : 30)
+                            .frame(maxWidth: .infinity)
+                    } else {
+                        GeometryReader { geometry in
+                            let inset = max(compactControls ? 20 : 30, (geometry.size.width - AppTheme.readingMeasure) / 2)
+                            readingText(horizontalInset: inset)
+                        }
+                    }
+                }.padding(.top, AppTheme.readingTopInset).frame(maxWidth: .infinity)
+            }
             Divider().overlay(rule)
             HStack {
                 pageButton("上一\(paginated ? "页" : state.book.unit)", "chevron.left",
@@ -514,6 +532,17 @@ struct ReaderView: View {
                     turnPage(forward: false)
                 }
                 Spacer()
+                if state.book.kind == "PDF" {
+                    Button(state.originalPDF == nil ? "载入原页…" : pdfURL == nil ? "查看原页" : "文本精读") {
+                        if state.originalPDF == nil { state.importBook() }
+                        else {
+                            state.flushReadingProgress()
+                            state.textSelection = nil
+                            state.noteSelection = nil
+                            state.textPDFBook = pdfURL == nil ? nil : state.book.id
+                        }
+                    }.buttonStyle(AppActionButtonStyle(quiet: true))
+                }
                 Menu {
                     ForEach(state.book.pages.indices, id: \.self) { page in
                         Button("第 \(page + 1) \(state.book.unit)") { state.showPage(page) }
@@ -547,20 +576,17 @@ struct ReaderView: View {
     func pageButton(_ label: String, _ icon: String, _ enabled: Bool, compact: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             readerControl(label, icon: icon, compact: compact)
-        }.buttonStyle(AppActionButtonStyle()).help(label).disabled(!enabled)
+        }.buttonStyle(AppActionButtonStyle()).help("\(label)（\(icon == "chevron.left" ? "←" : "→")）").disabled(!enabled)
     }
 
     var inspector: some View {
         Group {
             if modelChat.isPresented {
-                ModelChatView(chat: modelChat, preferences: state.preferences, fontSize: definitionFontSize,
-                              returnTitle: sentenceAnalysis.source != nil || translation.source != nil ? "返回阅读结果" : "返回词典")
+                ModelChatView(chat: modelChat, preferences: state.preferences, fontSize: definitionFontSize, analysisAction: state.analysisAction,
+                              returnTitle: sentenceAnalysis.source != nil ? "返回阅读结果" : "返回词典")
             } else if sentenceAnalysis.source != nil {
                 SentenceAnalysisView(analysis: sentenceAnalysis, fontSize: definitionFontSize,
                                      discuss: discussSource(sentenceAnalysis.source))
-            } else if translation.source != nil {
-                LocalTranslationResultView(translation: translation, fontSize: definitionFontSize,
-                                            discuss: discussSource(translation.source))
             } else {
                 dictionaryInspector
             }
@@ -569,7 +595,7 @@ struct ReaderView: View {
 
     private func discussSource(_ source: String?) -> (() -> Void)? {
         guard let source, let range = state.textSelection,
-              TranslationModel.selectedText(range, in: state.book.pages[state.book.page]) == source else { return nil }
+              ReadingSelection.selectedText(range, in: state.book.pages[state.book.page]) == source else { return nil }
         return { state.chatSelection(range, preservingResult: true) }
     }
 
@@ -581,60 +607,11 @@ struct ReaderView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if let lookup = state.lookup {
-                        occurrence(lookup.occurrence)
-                        HStack {
-                            if lookup.definition.source == nil {
-                                Button("AI 语境释义", action: state.retryLookup)
-                                    .buttonStyle(AppActionButtonStyle(prominent: true))
-                                    .disabled(state.querying)
-                            } else {
-                                Button("重新释义", action: state.regenerateLookup)
-                                    .buttonStyle(AppActionButtonStyle())
-                                    .disabled(state.querying)
-                            }
-                            Button("追问") { state.chatSelection(lookup.range) }
-                                .buttonStyle(AppActionButtonStyle())
-                        }
-                        if state.querying {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("正在查询语境释义…").font(.system(size: max(13, definitionFontSize - 3))).foregroundStyle(muted)
-                                Spacer()
-                                Button("停止", action: state.stopLookup).buttonStyle(AppActionButtonStyle())
-                            }
-                        }
-                        if let failure = state.lookupFailure {
-                            Text(failure).font(.system(size: max(14, definitionFontSize - 2))).foregroundStyle(.red).textSelection(.enabled)
-                            HStack(spacing: 14) {
-                                Button("重试", action: state.retryLookup)
-                                SettingsLink { Text("设置") }
-                            }.font(.system(size: 14)).tint(accent)
-                        }
-                        if state.reusedDefinition {
-                            Text("已读取这条原句的语境释义")
-                                .font(.system(size: max(12, definitionFontSize - 4))).foregroundStyle(muted)
-                        }
-                        if let warning = state.cacheWarning {
-                            Text(warning).font(.system(size: max(12, definitionFontSize - 4))).foregroundStyle(muted)
-                        }
-                        definition(lookup.definition, showMissingMeaning: !state.querying && state.lookupFailure == nil,
-                                   selectedWord: lookup.occurrence.context.word)
-                        let added = state.contains(lookup)
-                        Button { state.save(lookup) } label: {
-                            Label(added ? "已保存这条例句" : state.hasSavedExample(lookup) ? "更新这条例句" : "加入生词本", systemImage: added ? "checkmark" : "bookmark")
-                                .font(.system(size: 14, weight: .semibold)).padding(11).frame(maxWidth: .infinity)
-                                .foregroundStyle(added ? accent : .white)
-                                .background(added ? tintWash : accent, in: RoundedRectangle(cornerRadius: 8))
-                        }.buttonStyle(.plain).disabled(added || state.querying)
-                        if added {
-                            Button("在生词本中查看") {
-                                state.selectedWord = lookup.key
-                                state.inNotebook = true
-                            }.buttonStyle(.plain).font(.system(size: 13, weight: .semibold)).foregroundStyle(accent)
-                        }
+                        definition(lookup.definition, selectedWord: lookup.occurrence.context.word, lookup: lookup)
+                        occurrence(lookup.occurrence) { state.chatSelection(lookup.range) }
                     } else {
                         Text("在原句里学日语").font(.system(size: 25, weight: .semibold))
-                        Text("选中单词，查看原句和释义。遇到难句时，选中完整句子即可翻译、分析或追问。")
+                        Text("选中单词，查看原句和释义。遇到难句时，点击选文旁的对话图标即可分析或追问。")
                             .font(.system(size: 18)).foregroundStyle(muted).lineSpacing(6)
                         if state.book.kind == "示例", state.book.page == 0,
                            let range = state.book.pages[0].range(of: "喫茶店") {
@@ -644,7 +621,7 @@ struct ReaderView: View {
                         }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(21)
-            }
+            }.id(state.lookup?.occurrence.id)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -776,27 +753,106 @@ struct ReaderView: View {
         }
     }
 
-    private func importedDictionaryContent(_ text: String, head: String, reading: String) -> some View {
+    private func dictionaryParagraphs(_ text: String, heading: String, head: String, reading: String) -> some View {
         let paragraphs = DictionaryParagraph.parse(text)
         return VStack(alignment: .leading, spacing: 14) {
             ForEach(paragraphs.indices, id: \.self) { index in
                 if case .sense(let label, let content) = paragraphs[index] {
                     VStack(alignment: .leading, spacing: 12) {
                         Text(label).font(.system(size: 13, weight: .semibold)).foregroundStyle(accent)
-                        ForEach(content.indices, id: \.self) { dictionaryParagraph(content[$0], heading: text.components(separatedBy: "\n").first ?? "", head: head, reading: reading) }
+                        ForEach(content.indices, id: \.self) { dictionaryParagraph(content[$0], heading: heading, head: head, reading: reading) }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
                     .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 8))
                     .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(rule) }
                 } else {
-                    dictionaryParagraph(paragraphs[index], heading: text.components(separatedBy: "\n").first ?? "", head: head, reading: reading)
+                    dictionaryParagraph(paragraphs[index], heading: heading, head: head, reading: reading)
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
     }
 
-    func definition(_ value: Definition, showMissingMeaning: Bool = true, selectedWord: String? = nil) -> some View {
+    private struct MeikyoGroup {
+        let title: String
+        var lines: [String] = []
+
+        static func split(_ entry: String) -> [Self] {
+            var groups = [MeikyoGroup(title: "")]
+            for line in entry.components(separatedBy: "\n") {
+                let title = line.trimmingCharacters(in: .whitespaces)
+                if title.range(of: #"^[（(][一二三四五六七八九十]+[）)]"#, options: .regularExpression) != nil {
+                    groups.append(MeikyoGroup(title: title))
+                } else {
+                    groups[groups.count - 1].lines.append(line)
+                }
+            }
+            return groups
+        }
+    }
+
+    private struct MeikyoDisclosure<Content: View>: View {
+        let title: String
+        let fontSize: Double
+        @ViewState var expanded: Bool
+        @ViewBuilder var content: () -> Content
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 8) {
+                Button { expanded.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 12, weight: .semibold)).frame(width: 14)
+                            .accessibilityHidden(true)
+                        Text(title).font(.system(size: max(18, fontSize - 1), weight: .semibold))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(accent).padding(.vertical, 4).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).accessibilityLabel(title)
+                .accessibilityValue(expanded ? "已展开" : "已收起")
+                if expanded { content() }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func importedDictionaryContent(_ text: String, name: String, head: String, reading: String) -> some View {
+        if name.contains("明鏡") || name.contains("明镜") || name.localizedStandardContains("meikyo") {
+            let entries = text.components(separatedBy: "\n\n")
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(entries.indices, id: \.self) { entryIndex in
+                    let groups = MeikyoGroup.split(entries[entryIndex])
+                    let heading = groups[0].lines.first ?? ""
+                    ForEach(groups.indices, id: \.self) { index in
+                        let group = groups[index]
+                        if index == 0 {
+                            if !group.lines.isEmpty {
+                                dictionaryParagraphs(group.lines.joined(separator: "\n"), heading: heading, head: head, reading: reading)
+                            }
+                        } else {
+                            MeikyoDisclosure(title: group.title, fontSize: definitionFontSize, expanded: index == 1) {
+                                dictionaryParagraphs(group.lines.joined(separator: "\n"), heading: heading, head: head, reading: reading)
+                            }
+                        }
+                    }
+                }
+            }.id(text)
+        } else {
+            dictionaryParagraphs(text, heading: text.components(separatedBy: "\n").first ?? "", head: head, reading: reading)
+        }
+    }
+
+    private func saveWordButton(_ lookup: Lookup) -> some View {
+        let saved = state.contains(lookup)
+        let title = saved ? "已保存这条例句" : state.hasSavedExample(lookup) ? "更新这条例句" : "加入生词本"
+        return Button { state.save(lookup) } label: {
+            Label(title, systemImage: saved ? "checkmark" : "bookmark")
+                .labelStyle(.iconOnly)
+        }.buttonStyle(AppActionButtonStyle()).fixedSize().disabled(saved).help(title)
+    }
+
+    func definition(_ value: Definition, showMissingMeaning: Bool = true, selectedWord: String? = nil, lookup: Lookup? = nil) -> some View {
         let value = state.dictionary.addingDictionaryEnglish(to: value)
         let displayedHead = value.source == nil ? value.head : (selectedWord ?? value.head)
         let headword = Text(displayedHead)
@@ -812,18 +868,30 @@ struct ReaderView: View {
         .buttonStyle(.link)
         .fixedSize()
         .help("优先打开 MOJi 客户端，无法打开时使用浏览器搜索")
+        let actions = HStack(spacing: 8) {
+            moji
+            SpeechButton(text: value.reading.isEmpty ? displayedHead : value.reading, label: "朗读单词")
+        }.fixedSize()
         return VStack(alignment: .leading, spacing: 12) {
             ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
                     headword.fixedSize(horizontal: true, vertical: false)
-                    SpeechButton(text: value.reading.isEmpty ? displayedHead : value.reading, label: "朗读单词")
-                    moji
+                    if let lookup { saveWordButton(lookup) }
+                    actions
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    headword
-                    SpeechButton(text: value.reading.isEmpty ? displayedHead : value.reading, label: "朗读单词")
-                    moji
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        headword.fixedSize(horizontal: false, vertical: true)
+                        if let lookup { saveWordButton(lookup) }
+                    }
+                    actions
                 }
+            }
+            if let lookup, state.contains(lookup) {
+                Button("在生词本中查看") {
+                    state.selectedWord = lookup.key
+                    state.inNotebook = true
+                }.buttonStyle(.link).font(.system(size: 13))
             }
             if value.source == nil && !value.reading.isEmpty && value.reading != displayedHead {
                 Text(value.reading).font(.system(size: definitionFontSize + 2)).foregroundStyle(accent).textSelection(.enabled)
@@ -834,7 +902,7 @@ struct ReaderView: View {
             if let name = value.dictionaryName {
                 Text("本地词典 · \(name)").font(.system(size: 14, weight: .semibold)).foregroundStyle(accent).padding(.top, 4)
                 if let text = value.dictionaryText {
-                    importedDictionaryContent(text, head: value.head, reading: value.reading)
+                    importedDictionaryContent(text, name: name, head: value.head, reading: value.reading)
                 }
             }
             if value.source == nil, let etymology = value.etymology {
@@ -978,7 +1046,7 @@ struct ReaderView: View {
             if let warning = sentenceAnalysis.historyWarning { Text(warning).foregroundStyle(muted) }
             if entries.isEmpty {
                 historyEmptyState("这本书还没有长句分析记录。", icon: "text.alignleft",
-                                  guidance: "在阅读中选中一个完整句子，点「长句分析」。分析完成后，结果会自动出现在这里。", book: book)
+                                  guidance: "在阅读中选中句子或段落，打开对话并点「长句分析」。分析完成后，结果会自动出现在这里。", book: book)
             }
             ForEach(entries) { entry in
                 historyRow(book: book, page: entry.page, text: entry.text, subtitle: entry.serviceName,
@@ -1096,15 +1164,24 @@ struct ReaderView: View {
         }
     }
 
-    func occurrence(_ example: Occurrence) -> some View {
+    func occurrence(_ example: Occurrence, discuss: (() -> Void)? = nil) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("原句").font(.system(size: 12, weight: .semibold)).foregroundStyle(accent)
             sentence(example.context).font(.system(size: definitionFontSize)).lineSpacing(6).textSelection(.enabled)
             Divider().overlay(rule)
-            Label(state.library.books.first { $0.id == example.bookID }?.title ?? example.filename,
-                  systemImage: "doc.text").font(.system(size: 13, weight: .medium))
-                .foregroundStyle(muted).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            Text(example.location).font(.system(size: 12, design: .monospaced)).foregroundStyle(muted)
+            HStack(alignment: .bottom, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(state.library.books.first { $0.id == example.bookID }?.title ?? example.filename,
+                          systemImage: "doc.text").font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(muted).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    Text(example.location).font(.system(size: 12, design: .monospaced)).foregroundStyle(muted)
+                }
+                if let discuss {
+                    Spacer(minLength: 0)
+                    Button("追问", action: discuss)
+                        .buttonStyle(AppActionButtonStyle()).fixedSize()
+                }
+            }
         }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(paper, in: RoundedRectangle(cornerRadius: 8))
             .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(rule) }
@@ -1408,11 +1485,10 @@ struct NotebookExportView: View {
 
 struct DefinitionSettingsView: View {
     private enum Tab: String, CaseIterable {
-        case reading = "阅读显示", model = "大模型", translation = "本地翻译"
+        case reading = "阅读显示", model = "大模型"
     }
     @ObservedObject var state: ReaderState
     @ObservedObject var preferences: DefinitionPreferences
-    @ObservedObject var translation: LocalTranslation
     @ViewState private var draft = DefinitionSettings()
     @ViewState private var keys: [ModelProvider: String] = [:]
     @ViewState private var loadedKeys: Set<ModelProvider> = []
@@ -1460,7 +1536,7 @@ struct DefinitionSettingsView: View {
                         .font(AppTheme.captionFont).foregroundStyle(muted)
                     Toggle("显示汉字假名", isOn: $showReadingKana)
                     Toggle("单击自动查词", isOn: $singleClickLookupEnabled)
-                    Text("关闭后，选中文字并点击「词典释义」或「大模型释义」才会查询。按 ⌘C 复制。")
+                    Text("开启后，单击、双击或拖选单词都会打开词典释义。按 ⌘C 复制。")
                         .font(AppTheme.captionFont).foregroundStyle(muted)
                     HStack(spacing: 12) {
                         Text("释义字号")
@@ -1485,11 +1561,9 @@ struct DefinitionSettingsView: View {
                         Text(message).font(AppTheme.captionFont).foregroundStyle(.red)
                     }
                 }
-                } else if tab == .translation {
-                    LocalTranslationSettingsContent(translation: translation)
                 } else {
                 Section("大模型") {
-                    Text("普通查词使用离线词典。「大模型释义」「长句分析」「大模型对话」共用以下配置，仅在主动查询或发送问题时请求。")
+                    Text("普通查词使用离线词典。「长句分析」和「大模型对话」共用以下配置，仅在主动查询或发送问题时请求。")
                         .font(AppTheme.captionFont).foregroundStyle(muted)
                     Picker("服务商", selection: $draft.provider) {
                         ForEach(ModelProvider.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -1505,7 +1579,7 @@ struct DefinitionSettingsView: View {
                     }
                     SecureField("API key", text: apiKey, prompt: Text("输入你的 API key"))
                         .disabled(!loadedKeys.contains(draft.provider))
-                    Text("API key 保存在 macOS 钥匙串中。释义发送词语及原句，长句分析发送所选句段，对话发送选文、附近原文与本次对话记录，费用由你的 API 账户承担。")
+                    Text("API key 保存在 macOS 钥匙串中。长句分析发送所选句段，对话发送选文、附近原文与本次对话记录，费用由你的 API 账户承担。")
                         .font(AppTheme.captionFont).foregroundStyle(muted)
                 }
                 }
@@ -1575,19 +1649,15 @@ struct DefinitionSettingsView: View {
 
     var body: some Scene {
         Window("读解", id: "main") {
-            ReaderView(state: state, translation: state.translation, sentenceAnalysis: state.sentenceAnalysis, modelChat: state.modelChat)
+            ReaderView(state: state, sentenceAnalysis: state.sentenceAnalysis, modelChat: state.modelChat)
+                .task { LocalSpeech.shared.warmIfInstalled() }
         }
             .defaultSize(width: 1180, height: 740)
             .commands {
                 CommandGroup(replacing: .newItem) {
                     Button("导入文件…", action: state.importBook).keyboardShortcut("o")
                 }
-                CommandMenu("阅读") {
-                    Button("大模型释义", action: state.defineSelectedWordWithModel)
-                        .keyboardShortcut("l", modifiers: [.command, .shift])
-                        .disabled(!state.canDefineModelSelection)
-                }
             }
-        Settings { DefinitionSettingsView(state: state, preferences: state.preferences, translation: state.translation) }
+        Settings { DefinitionSettingsView(state: state, preferences: state.preferences) }
     }
 }

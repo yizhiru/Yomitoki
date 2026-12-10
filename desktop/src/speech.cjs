@@ -22,8 +22,10 @@ function createLocalSpeech(executable, cache, notify) {
     states.set(engine, value);
     notify(engine, value);
   }
-  function open(engine) {
-    const child = spawn(executable, [path.join(cache, engine)], {
+  function open(engine, warm = false) {
+    const args = [path.join(cache, engine)];
+    if (warm) args.push('--warm');
+    const child = spawn(executable, args, {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -55,7 +57,14 @@ function createLocalSpeech(executable, cache, notify) {
       if (!worker.active || workers.get(engine) !== worker) return;
       try {
         const message = JSON.parse(line);
-        if (message.state) {
+        if (message.pcm) {
+          const pcm = Buffer.from(message.pcm, 'base64');
+          if (!pcm.length || pcm.length % 2 || pcm.length > 1024 * 1024) throw new Error('Invalid PCM');
+          armTimer();
+          worker.active.onAudio(new Uint8Array(pcm));
+          return;
+        }
+        if (message.state && message.state !== 'complete') {
           armTimer();
           update(engine, message);
           return;
@@ -63,6 +72,9 @@ function createLocalSpeech(executable, cache, notify) {
         if (message.error) {
           update(engine, { state: 'error', message: message.error });
           worker.active.reject(new Error(message.error));
+        } else if (message.state === 'complete') {
+          update(engine, { state: 'ready' });
+          worker.active.resolve(null);
         } else {
           const wav = Buffer.from(message.wav, 'base64');
           if (
@@ -88,7 +100,11 @@ function createLocalSpeech(executable, cache, notify) {
   }
   return {
     statuses: () => Object.fromEntries(engines.map((engine) => [engine, status(engine)])),
-    async synthesize(engine, text, style = voicevoxVoices[0].id) {
+    warm() {
+      if (!workers.has('voicevox') && existsSync(path.join(cache, 'voicevox', 'ready.json')))
+        open('voicevox', true);
+    },
+    async synthesize(engine, text, style = voicevoxVoices[0].id, onAudio) {
       if (
         !engines.includes(engine) ||
         typeof text !== 'string' ||
@@ -102,13 +118,17 @@ function createLocalSpeech(executable, cache, notify) {
       if (['missing', 'error'].includes(status(engine).state))
         update(engine, { state: 'preparing' });
       return new Promise((resolve, reject) => {
-        const request = { text, style: engine === 'voicevox' ? style : undefined, resolve, reject };
+        const request = { text, style: engine === 'voicevox' ? style : undefined, resolve, reject, onAudio };
         if (!worker.active) worker.send(request);
         else {
           worker.next?.reject(new Error('已切换朗读内容。'));
           worker.next = request;
         }
       });
+    },
+    stop() {
+      // Playback happens in the renderer. Only unfinished synthesis needs cancelling.
+      if (workers.get('voicevox')?.active) this.close();
     },
     close() {
       const current = [...workers.values()];

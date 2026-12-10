@@ -8,19 +8,18 @@ const { Dictionary, ImportedDictionary, selectionLevel } = require('./dictionary
 const { readBook, bookMetadata } = require('./imports.cjs');
 const { readEbook } = require('./ebook-import.cjs');
 const { importEpubNotes, embeddingFor } = require('./epub-annotations.cjs');
-const { endpoint, completion, decodeAnalysis, decodeDefinition, prompts } = require('./models.cjs');
+const { endpoint, completion, decodeAnalysis, prompts } = require('./models.cjs');
 const { createLocalSpeech } = require('./speech.cjs');
-const { LocalEngine, MODEL, validateModel, downloadModel } = require('./translation.cjs');
 
 app.setName('Yomitoki');
 if (process.platform === 'win32') app.setAppUserModelId('org.yizhiru.yomitoki');
 if (process.env.YOMITOKI_DATA_DIRECTORY) app.setPath('userData', process.env.YOMITOKI_DATA_DIRECTORY);
 let speech;
-let window, store, dictionary, engine, ready, request, download, generation = 0, lastLookup, importing, quitting = false;
+let window, store, dictionary, ready, request, generation = 0, lastLookup, importing, quitting = false;
 let importedDictionary, dictionaryMessage, updatingDictionaries = false, exportingEPUB = false;
 const entryFile = path.join(__dirname, 'renderer/index.html');
 const resources = () => app.isPackaged ? path.join(process.resourcesPath, 'reading') : path.join(__dirname, '../.build/resources');
-const state = () => ({ ...store.publicState(), version: app.getVersion(), platform: process.platform, translationRuntime: engine.status(),
+const state = () => ({ ...store.publicState(), version: app.getVersion(), platform: process.platform,
   selectedDictionary: importedDictionary?.info.id || '', dictionaryMessage });
 const cancel = () => { generation++; request?.abort(); request = null; };
 function selected(input) {
@@ -69,11 +68,9 @@ async function saveSettings(input) {
     highlightJLPTWords: input.highlightJLPTWords === undefined ? current.highlightJLPTWords : Boolean(input.highlightJLPTWords),
     jlptHighlightLevels: jlptLevels.filter(level => levels.includes(level)),
     showReadingKana: input.showReadingKana ?? current.showReadingKana ?? true,
-    provider: input.provider ?? current.provider, model: input.model ?? current.model, url: input.url ?? current.url,
-    mirror: input.mirror ?? current.mirror, translationAcceleration: input.translationAcceleration ?? current.translationAcceleration };
+    provider: input.provider ?? current.provider, model: input.model ?? current.model, url: input.url ?? current.url };
   if (!['deepseek', 'custom'].includes(next.provider) || typeof next.model !== 'string' || next.model.length > 200
-    || typeof next.url !== 'string' || next.url.length > 2000 || !['hf', 'modelscope'].includes(next.mirror)
-    || !['auto', 'gpu', 'cpu'].includes(next.translationAcceleration)) throw new Error('模型配置无效。');
+    || typeof next.url !== 'string' || next.url.length > 2000) throw new Error('模型配置无效。');
   if (input.provider || input.url) endpoint(next);
   if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
     if (input.apiKey.length > 4000 || /[\r\n]/.test(input.apiKey)) throw new Error('API key 格式无效。');
@@ -82,7 +79,6 @@ async function saveSettings(input) {
   }
   if (input.clearKey) next.keyBlob = '';
   store.change(data => Object.assign(data.settings, next));
-  if (next.translationAcceleration !== current.translationAcceleration) { cancel(); await engine.stop(); }
   return state();
 }
 async function query(action, input) {
@@ -91,33 +87,15 @@ async function query(action, input) {
   const selection = selected(input.selection);
   const { level, text, before, after } = selection;
   const check = () => { signal.throwIfAborted(); if (version !== generation) throw new Error('已取消。'); };
-  if (['dictionary', 'definition'].includes(action) && level !== 'word') throw new Error('词典释义仅用于单词选区。');
-  if (action === 'analysis' && level !== 'sentence') throw new Error('长句分析仅用于完整单句。');
-  if (action === 'translate' && !['sentence', 'paragraph'].includes(level)) throw new Error('请选中完整句子或段落后翻译。');
-  if (['analysis', 'translate'].includes(action) && text.length > 2000) throw new Error('一次最多选择 2000 字符。');
-  if (action === 'dictionary' || action === 'definition') {
+  if (action === 'dictionary' && level !== 'word') throw new Error('词典释义仅用于单词选区。');
+  if (action === 'analysis' && !['sentence', 'paragraph'].includes(level)) throw new Error('请选择完整句子或段落进行分析。');
+  if (action === 'analysis' && text.length > 2000) throw new Error('一次最多选择 2000 字符。');
+  if (action === 'dictionary') {
     const definition = dictionary.lookup(text, before, after);
     const context = wordContext(store.book, selection);
     const local = importedDictionary ? importedDictionary.lookup(text, definition) : definition;
-    if (action === 'dictionary') {
-      lastLookup = { definition: local, selection, context };
-      return { type: action, definition: local, selection, context };
-    }
-    const settings = store.data.settings;
-    const key = store.cacheKey('definition-context-v2', settings.provider, endpoint(settings).href, settings.model, context);
-    let result = !input.refresh && store.cached(key), cached = Boolean(result);
-    if (!result) {
-      result = decodeDefinition(await completion(settings, await apiKey(), [{ role: 'system', content: prompts.definition },
-        { role: 'user', content: JSON.stringify(context) }], { signal, maxTokens: 1024 }));
-      check();
-      const dictionaryValue = dictionary.lookup(result.head);
-      result = { ...result, english: dictionaryValue.english || definition.english, pos: dictionaryValue.pos,
-        source: `${settings.provider === 'deepseek' ? 'DeepSeek' : '自定义模型'} · ${settings.model}` };
-      store.cache(key, result);
-    }
-    result = { ...result, dictionaryName: local.dictionaryName, dictionaryText: local.dictionaryText };
-    check(); lastLookup = { definition: result, selection, context };
-    return { type: action, definition: result, selection, context, cached };
+    lastLookup = { definition: local, selection, context };
+    return { type: action, definition: local, selection, context };
   }
   if (action === 'analysis') {
     const settings = store.data.settings;
@@ -135,16 +113,6 @@ async function query(action, input) {
       data.analyses = [{ id, selection, analysis: result, serviceName }, ...data.analyses.filter(entry => entry.id !== id)];
     });
     return { type: action, analysis: result, selection, cached };
-  }
-  if (action === 'translate') {
-    const model = store.data.settings.modelPath;
-    if (!model) throw new Error('请先在设置中下载或选择本地翻译模型。');
-    const info = await fs.stat(model);
-    const identity = `${model}|${info.size}|${info.mtimeMs}`;
-    const key = store.cacheKey('ja-zh-v1', identity, text);
-    let result = !input.refresh && store.cached(key), cached = Boolean(result);
-    if (!result) { result = await engine.translate(model, text, signal, store.data.settings.translationAcceleration); check(); store.cache(key, result); }
-    check(); return { type: action, translation: result, selection, cached, execution: cached ? null : engine.status() };
   }
   if (action === 'chat') {
     if (typeof input.question !== 'string' || !input.question.trim() || input.question.length > 4000) throw new Error('请输入问题（最多 4000 字符）。');
@@ -227,10 +195,26 @@ async function dispatch(action, input = {}) {
   if (action === 'cancel') { cancel(); return true; }
   await ready;
   switch (action) {
-    case 'speech': return speech.synthesize('voicevox', input?.text, input?.style);
-    case 'speech-stop': speech.close(); return true;
+    case 'speech':
+      return speech.synthesize('voicevox', input.text, input.style, pcm => {
+        if (!window.isDestroyed()) window.webContents.send('speech-progress', { state: 'audio', token: input.token, pcm });
+      });
+    case 'speech-stop': speech.stop(); return true;
 
     case 'state': return state();
+    case 'pdf-original': {
+      const book = store.book;
+      if (book?.kind !== 'PDF' || book.id !== input.bookID || !/^[a-f0-9]{64}$/.test(book.pdfAsset)) throw new Error('请重新导入原 PDF。');
+      return fs.readFile(path.join(store.directory, 'pdf', book.pdfAsset + '.pdf'));
+    }
+    case 'pdf-page': {
+      const book = store.book;
+      if (book?.kind === 'PDF' && book.id === input.bookID && Number.isInteger(input.page) &&
+          input.page >= 0 && input.page < book.pages.length && input.page !== book.page) {
+        store.change(data => Object.assign(data.books.find(item => item.id === book.id), { page: input.page, readingOffset: 0 }));
+      }
+      return;
+    }
     case 'settings': return saveSettings(input);
     case 'open-markdown-link': {
       let url;
@@ -240,7 +224,6 @@ async function dispatch(action, input = {}) {
       return true;
     }
     case 'import-dictionary': case 'select-dictionary': return changeDictionary(action, input);
-    case 'detect-gpu': return engine.detect(true);
     case 'import': {
       if (importing) throw new Error('已有文档正在导入，请等待或取消。');
       const controller = new AbortController(); importing = controller;
@@ -248,7 +231,7 @@ async function dispatch(action, input = {}) {
         const result = await dialog.showOpenDialog(window, { title: '导入日语文档', properties: ['openFile'], filters: [{ name: '阅读文档', extensions: ['pdf', 'epub', 'mobi', 'srt', 'txt', 'md'] }] });
         if (result.canceled) return null;
         controller.signal.throwIfAborted();
-        const book = await readBook(result.filePaths[0], { signal: controller.signal, parent: window });
+        const book = await readBook(result.filePaths[0], { signal: controller.signal, parent: window, pdfDirectory: path.join(store.directory, 'pdf') });
         const marks = book.epubMarks;
         delete book.epubMarks;
         controller.signal.throwIfAborted(); cancel(); lastLookup = null;
@@ -268,6 +251,7 @@ async function dispatch(action, input = {}) {
             }
             if (book.metadata) existing.metadata = { ...book.metadata, ...existing.metadata };
             if (book.epubSourcePath) existing.epubSourcePath = book.epubSourcePath;
+            if (book.pdfAsset) existing.pdfAsset = book.pdfAsset;
           }
           if (book.kind === 'EPUB') (existing ?? book).skippedEpubMarks =
             (book.skippedEpubMarks ?? 0) + importEpubNotes(existing ?? book, marks, data.notes);
@@ -379,7 +363,7 @@ async function dispatch(action, input = {}) {
       if (!Number.isInteger(input.offset) || input.offset < 0 || input.offset >= text.length) return null;
       return dictionary.wordAt(text, input.offset);
     }
-    case 'dictionary': case 'definition': case 'analysis': case 'translate': case 'chat': return query(action, input);
+    case 'dictionary': case 'analysis': case 'chat': return query(action, input);
     case 'save-word': {
       if (!lastLookup) throw new Error('请先查询单词。');
       const { definition, selection, context } = lastLookup, id = definition.head + '\n' + definition.reading;
@@ -410,7 +394,7 @@ async function dispatch(action, input = {}) {
     }
     case 'chat-history': {
       const selection = selected(input);
-      return store.data.chats.find(chat => chat.id === sourceKey(selection))?.messages || [];
+      return { selection, messages: store.data.chats.find(chat => chat.id === sourceKey(selection))?.messages || [] };
     }
     case 'delete-analysis':
       store.change(data => { data.analyses = data.analyses.filter(entry => entry.id !== input.id); });
@@ -423,29 +407,11 @@ async function dispatch(action, input = {}) {
       const selection = selected(input); cancel();
       store.change(data => { data.chats = data.chats.filter(chat => chat.id !== sourceKey(selection)); }); return true;
     }
-    case 'select-model': {
-      if (download) throw new Error('请先取消模型下载。');
-      const chosen = await dialog.showOpenDialog(window, { title: '选择 Hy-MT2 Q4 模型', properties: ['openFile'], filters: [{ name: 'GGUF 模型', extensions: ['gguf'] }] });
-      if (chosen.canceled) return state();
-      const model = await validateModel(chosen.filePaths[0]);
-      cancel(); await engine.stop(); store.change(data => { data.settings.modelPath = model; }); return state();
-    }
-    case 'download-model': {
-      if (download) throw new Error('模型正在下载。');
-      download = new AbortController();
-      try {
-        const model = await downloadModel(path.join(store.directory, 'models'), store.data.settings.mirror,
-          progress => { if (!window.isDestroyed()) window.webContents.send('model-progress', progress); }, download.signal);
-        cancel(); await engine.stop(); store.change(data => { data.settings.modelPath = model; }); return state();
-      } finally { download = null; }
-    }
-    case 'cancel-download': download?.abort(); return true;
-    case 'release-model': cancel(); await engine.stop(); return true;
     default: throw new Error('未知操作。');
   }
 }
 app.whenReady().then(async () => {
-  store = new Store(app.getPath('userData')); dictionary = new Dictionary(); engine = new LocalEngine(resources());
+  store = new Store(app.getPath('userData')); dictionary = new Dictionary();
   const speechName = process.platform === 'win32' ? 'voicevox-worker.exe' : 'voicevox-worker';
   speech = createLocalSpeech(path.join(resources(), 'voicevox-worker', speechName),
     path.join(app.getPath('userData'), 'speech'), (_engine, status) => {
@@ -467,9 +433,6 @@ app.whenReady().then(async () => {
     { label: '导入文档…', accelerator: 'CmdOrCtrl+O', click: () => window.webContents.send('import-request') }, { role: 'quit', label: '退出' }] },
     { label: '编辑', submenu: [{ role: 'undo', label: '撤销' }, { role: 'redo', label: '重做' }, { type: 'separator' },
       { role: 'cut', label: '剪切' }, { role: 'copy', label: '复制' }, { role: 'paste', label: '粘贴' }, { role: 'selectAll', label: '全选' }] },
-    { label: '阅读', submenu: [
-      { label: '大模型释义', accelerator: 'CmdOrCtrl+Shift+L', click: () => window.webContents.send('model-definition-request') }
-    ] },
     ...(!app.isPackaged ? [{ label: '开发', submenu: [{ role: 'reload', label: '刷新界面' }] }] : [])]));
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
@@ -486,10 +449,9 @@ app.whenReady().then(async () => {
     catch (error) { return { ok: false, error: error.message || '操作失败。' }; }
   });
   await window.loadFile(entryFile);
+  if (!quitting) speech.warm();
 }).catch(error => { dialog.showErrorBox('读解无法启动', error.message + '\n原有数据不会被覆盖。'); app.quit(); });
 app.on('window-all-closed', () => app.quit());
-app.on('before-quit', event => {
-  if (quitting) return;
-  event.preventDefault(); quitting = true; speech?.close(); cancel(); importing?.abort(); download?.abort();
-  Promise.resolve(engine?.stop()).finally(() => app.quit());
+app.on('before-quit', () => {
+  quitting = true; speech?.close(); cancel(); importing?.abort();
 });

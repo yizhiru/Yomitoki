@@ -11,11 +11,5 @@ contextBridge.exposeInMainWorld('yomitoki', {
     ipcRenderer.on('speech-progress', handler);
     return () => ipcRenderer.removeListener('speech-progress', handler);
   },
-  onProgress: callback => {
-    const handler = (_event, progress) => callback(progress);
-    ipcRenderer.on('model-progress', handler);
-    return () => ipcRenderer.removeListener('model-progress', handler);
-  },
-  onImport: callback => { ipcRenderer.on('import-request', () => callback()); },
-  onModelDefinition: callback => { ipcRenderer.on('model-definition-request', () => callback()); }
+  onImport: callback => { ipcRenderer.on('import-request', () => callback()); }
 });

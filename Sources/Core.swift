@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import NaturalLanguage
 import PDFKit
 import SQLite3
@@ -46,6 +47,7 @@ struct Book: Codable, Identifiable {
     var localReadings: [Int: [BookReading]]?
     var bookReadings: [String: String]?
     var epubSourcePath: String?
+    var pdfAsset: String?
     var importedEpubIDs: [String]?
     var epubMarks: [EpubMark]?
     var skippedEpubMarks: Int?
@@ -339,7 +341,7 @@ enum BookImport {
         let message: String
         var errorDescription: String? { message }
     }
-    @MainActor static func read(_ url: URL, ebookResources: URL? = nil, timeout: TimeInterval = 30) async throws -> Book {
+    @MainActor static func read(_ url: URL, ebookResources: URL? = nil, timeout: TimeInterval = 30, pdfDirectory: URL? = nil) async throws -> Book {
         try Task.checkCancellation()
         let kind = url.pathExtension.uppercased()
         let pages: [String]
@@ -348,9 +350,10 @@ enum BookImport {
         var epubMarks: [EpubMark]?
         var skippedEpubMarks: Int?
         var markdown: [[MarkdownBlock]]?
+        var pdfAsset: String?
         switch kind {
         case "PDF":
-            (pages, metadata) = try await Task.detached(priority: .userInitiated) { try readPDF(url) }.value
+            (pages, metadata, pdfAsset) = try await Task.detached(priority: .userInitiated) { try readPDF(url, directory: pdfDirectory) }.value
         case "TXT":
             pages = try await Task.detached(priority: .userInitiated) {
                 paginate(try readText(url, description: "文本文件"))
@@ -401,12 +404,12 @@ enum BookImport {
             throw Failure(message: "请选择 PDF、EPUB、MOBI、SRT、TXT 或 MD 文件。")
         }
         try Task.checkCancellation()
-        guard pages.contains(where: { !$0.isEmpty }) else {
+        guard !pages.isEmpty, pdfAsset != nil || pages.contains(where: { !$0.isEmpty }) else {
             throw Failure(message: "文件中没有可提取的文字。扫描版 PDF 需要先进行 OCR。")
         }
         return Book(name: url.lastPathComponent, kind: kind, pages: pages, metadata: metadata,
                     sourceReadings: sourceReadings, epubSourcePath: kind == "EPUB" ? url.path : nil,
-                    epubMarks: epubMarks, skippedEpubMarks: skippedEpubMarks, markdown: markdown)
+                    pdfAsset: pdfAsset, epubMarks: epubMarks, skippedEpubMarks: skippedEpubMarks, markdown: markdown)
     }
 
     private static func readText(_ url: URL, description: String) throws -> String {
@@ -449,8 +452,9 @@ enum BookImport {
         return pages
     }
 
-    private static func readPDF(_ url: URL) throws -> ([String], BookMetadata?) {
-        guard let doc = PDFDocument(url: url), !doc.isLocked else {
+    private static func readPDF(_ url: URL, directory: URL?) throws -> ([String], BookMetadata?, String?) {
+        let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard let doc = PDFDocument(data: bytes), !doc.isLocked, doc.pageCount > 0 else {
             throw Failure(message: "无法读取 PDF。请检查文件是否完整，或先解除密码保护。")
         }
         let attributes = doc.documentAttributes
@@ -462,7 +466,12 @@ enum BookImport {
             let text = doc.page(at: index)?.string ?? ""
             return clean(text.replacingOccurrences(of: #"(?<=[\p{Han}\p{Hiragana}\p{Katakana}、])\h*\n\h*(?=[\p{Han}\p{Hiragana}\p{Katakana}])"#, with: "", options: .regularExpression))
         }
-        return (pages, metadata)
+        guard let directory else { return (pages, metadata, nil) }
+        try Task.checkCancellation()
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try bytes.write(to: directory.appendingPathComponent(digest + ".pdf"), options: .atomic)
+        return (pages, metadata, digest)
     }
 
     private static func pdfMetadata(_ document: PDFDocument) -> BookMetadata? {

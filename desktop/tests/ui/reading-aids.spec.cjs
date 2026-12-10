@@ -114,7 +114,11 @@ test('imports SRT and preserves original selection offsets with reading aids ena
         if (data.getData('text/plain') !== '駅') throw new Error('Copy included reading annotations');
         document.dispatchEvent(new Event('selectionchange'));
       });
-      await page.getByRole('button', { name: '词典释义', exact: true }).click();
+      const dictionary = page.locator('#selection-toolbar').getByRole('button', { name: '词典释义', exact: true });
+      await expect(dictionary).toHaveText('');
+      await expect(dictionary).toHaveAttribute('title', '词典释义');
+      await page.screenshot({path: testInfo.outputPath('word-toolbar-' + width + '.png')});
+      await dictionary.click();
       await expect(page.locator('#detail-body h2')).toHaveText('駅');
       expect(await reader.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
       await page.screenshot({ path: testInfo.outputPath(`reading-aids-${width}.png`) });
@@ -128,7 +132,10 @@ test('imports SRT and preserves original selection offsets with reading aids ena
         getSelection().addRange(range);
         document.dispatchEvent(new Event('selectionchange'));
       });
-      await page.getByRole('button', {name:'校正读音',exact:true}).click();
+      await expect(page.locator('#selection-toolbar')).toBeVisible();
+      await expect(page.locator('#selection-toolbar button')).toHaveCount(3);
+      await first.click({button:'right'});
+      await page.locator('#reading-context-edit').click();
       await expect(page.locator('#reading-book-scope')).not.toBeChecked();
       await page.getByLabel('假名读音').fill(kana);
       if (wholeBook) await page.locator('#reading-book-scope').check();
